@@ -1,0 +1,144 @@
+# Reusable: live plugin evals with `claude plugin eval` (costs money).
+#
+# OFF BY DEFAULT. The job only runs when the CALLER repository has the
+# Actions variable ENABLE_LIVE_EVALS set to 'true'. To enable it later:
+#   1. In the plugin repo: Settings > Secrets and variables > Actions >
+#      Secrets: add ANTHROPIC_API_KEY (a key with a spend limit).
+#   2. Same page, Variables: add ENABLE_LIVE_EVALS = true.
+#   3. Call this workflow from a workflow_dispatch (or release) job, passing
+#      the secret explicitly:
+#        live-eval:
+#          uses: alexaiarchitect/plugin-ci/.github/workflows/plugin-eval-live.yml@<sha> # vX
+#          permissions:
+#            contents: read
+#          secrets:
+#            ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+#   Never call it from pull_request: fork PRs must not spend the key.
+# Every run is capped by max-cost-usd (the CLI aborts with exit 2 at the cap).
+name: plugin-eval-live
+
+on:
+  workflow_call:
+    inputs:
+      plugin-path:
+        description: Path to the plugin root.
+        type: string
+        required: false
+        default: "."
+      model:
+        description: Model for the eval runs.
+        type: string
+        required: false
+        default: "claude-opus-5-5"
+      judge-model:
+        description: Model for LLM graders.
+        type: string
+        required: false
+        default: "claude-sonnet-5-5"
+      max-cost-usd:
+        description: Hard cost ceiling in USD.
+        type: string
+        required: false
+        default: "10"
+      runs:
+        description: Runs per case.
+        type: string
+        required: false
+        default: "3"
+      claude-code-version:
+        description: Exact npm version of @anthropic-ai/claude-code.
+        type: string
+        required: false
+        default: "2.1.332"
+    secrets:
+      ANTHROPIC_API_KEY:
+        description: Anthropic API key used by the eval runs.
+        required: false
+
+permissions: {}
+
+jobs:
+  eval:
+    name: claude plugin eval (live)
+    if: vars.ENABLE_LIVE_EVALS == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24.22.3"
+          package-manager-cache: false
+
+      - name: Check inputs
+        env:
+          CLAUDE_CODE_VERSION: ${{ inputs.claude-code-version }}
+          MODEL: ${{ inputs.model }}
+          JUDGE_MODEL: ${{ inputs.judge-model }}
+          MAX_COST_USD: ${{ inputs.max-cost-usd }}
+          RUNS: ${{ inputs.runs }}
+          HAS_KEY: ${{ secrets.ANTHROPIC_API_KEY != '' }}
+        run: |
+          set -euo pipefail
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+          [ "$HAS_KEY" = "true" ] || fail "ANTHROPIC_API_KEY secret was not passed to this workflow"
+          printf '%s' "$CLAUDE_CODE_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || fail "claude-code-version must be X.Y.Z"
+          printf '%s' "$MODEL" | grep -Eq '^[A-Za-z0-9._:-]+$' || fail "model has unexpected characters"
+          printf '%s' "$JUDGE_MODEL" | grep -Eq '^[A-Za-z0-9._:-]+$' || fail "judge-model has unexpected characters"
+          printf '%s' "$MAX_COST_USD" | grep -Eq '^[0-9]+(\.[0-9]+)?$' || fail "max-cost-usd must be a number"
+          printf '%s' "$RUNS" | grep -Eq '^[1-9][0-9]*$' || fail "runs must be a positive integer"
+
+      - name: Install Claude Code CLI (pinned)
+        env:
+          CLAUDE_CODE_VERSION: ${{ inputs.claude-code-version }}
+          DISABLE_AUTOUPDATER: "1"
+        run: |
+          set -euo pipefail
+          prefix="$RUNNER_TEMP/claude-cli"
+          npm install --global --prefix "$prefix" --no-audit --no-fund \
+            "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"
+          echo "$prefix/bin" >>"$GITHUB_PATH"
+
+      - name: Run live eval
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          PLUGIN_PATH: ${{ inputs.plugin-path }}
+          MODEL: ${{ inputs.model }}
+          JUDGE_MODEL: ${{ inputs.judge-model }}
+          MAX_COST_USD: ${{ inputs.max-cost-usd }}
+          RUNS: ${{ inputs.runs }}
+          DISABLE_AUTOUPDATER: "1"
+        run: |
+          set -euo pipefail
+          claude --version
+          claude plugin eval "$PLUGIN_PATH" \
+            --scaffold \
+            --allow-tools Bash Write Edit \
+            --trust-plugin \
+            --runs "$RUNS" \
+            --ablation with-without \
+            --model "$MODEL" \
+            --judge-model "$JUDGE_MODEL" \
+            --threshold 0.8 \
+            --max-cost-usd "$MAX_COST_USD" \
+            --no-publish \
+            --json "$GITHUB_WORKSPACE/results.json"
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: plugin-eval-results
+          path: results.json
+          if-no-files-found: warn
+          retention-days: 30

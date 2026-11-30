@@ -1,0 +1,50 @@
+# Runs the reusable workflows of this repo against tests/fixture-plugin,
+# through local references, so a change is tested before callers pin it.
+name: self-test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  plugin-test:
+    uses: ./.github/workflows/plugin-test.yml # zizmor: ignore[self-repository]
+    permissions:
+      contents: read
+    with:
+      plugin-path: tests/fixture-plugin
+
+  lint:
+    uses: ./.github/workflows/lint.yml # zizmor: ignore[self-repository]
+    permissions:
+      contents: read
+    with:
+      shell-paths: "hooks-precommit scripts tests/fixture-plugin/hooks"
+      python-paths: "."
+
+  skill-scan:
+    uses: ./.github/workflows/skill-scan.yml # zizmor: ignore[self-repository]
+    permissions:
+      contents: read
+      security-events: write # upload SARIF to code scanning
+    with:
+      scan-paths: "tests/fixture-plugin/skills tests/fixture-plugin/hooks"
+      skillspector: true
+      # Fork PRs get a read-only token, so code-scanning upload would fail.
+      upload-sarif: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+
+  secret-scan:
+    uses: ./.github/workflows/secret-scan.yml # zizmor: ignore[self-repository]
+    permissions:
+      contents: read
+      security-events: write # upload SARIF to code scanning
+    with:
+      upload-sarif: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}

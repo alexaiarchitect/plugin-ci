@@ -1,0 +1,32 @@
+# Shared pre-commit hooks for Claude Code plugin repos.
+# Reference them from a plugin repo's .pre-commit-config.yaml:
+#   - repo: https://github.com/alexaiarchitect/plugin-ci
+#     rev: <full commit sha>  # vX.Y.Z
+#     hooks:
+#       - id: plugin-validate
+#       - id: plugin-pytest
+#       - id: hook-case-tables
+
+- id: plugin-validate
+  name: claude plugin validate --strict
+  description: Validate the plugin at the repo root; skips when the claude CLI is not installed.
+  entry: hooks-precommit/plugin-validate.sh
+  language: script
+  pass_filenames: false
+  always_run: true
+
+- id: plugin-pytest
+  name: pytest (tests/)
+  description: Run the plugin's pytest suite with the system python3 (pytest must be installed).
+  entry: python3 -m pytest tests -q
+  language: system
+  pass_filenames: false
+  always_run: true
+
+- id: hook-case-tables
+  name: hook case tables
+  description: Run tests/run_hook_cases.sh (with /bin/bash when present) if the repo has it.
+  entry: hooks-precommit/hook-case-tables.sh
+  language: script
+  pass_filenames: false
+  always_run: true

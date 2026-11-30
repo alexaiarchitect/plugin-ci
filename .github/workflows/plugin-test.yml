@@ -1,0 +1,160 @@
+# Reusable: pytest on Linux and macOS (macOS /bin/bash 3.2 asserted) plus
+# `claude plugin validate --strict` with a pinned Claude Code CLI.
+# Needs no secrets. Caller grants: contents: read.
+name: plugin-test
+
+on:
+  workflow_call:
+    inputs:
+      plugin-path:
+        description: Path to the plugin root (the folder holding .claude-plugin/plugin.json).
+        type: string
+        required: false
+        default: "."
+      python-versions:
+        description: JSON array of Python versions for the pytest matrix.
+        type: string
+        required: false
+        default: '["3.9","3.13"]'
+      claude-code-version:
+        description: Exact npm version of @anthropic-ai/claude-code used for validation.
+        type: string
+        required: false
+        default: "2.1.332"
+      test-command:
+        description: Test command, run with bash from plugin-path.
+        type: string
+        required: false
+        default: "python3 -m pytest tests -q"
+      run-macos:
+        description: Also run pytest on macos-latest (bash 3.2 at /bin/bash).
+        type: boolean
+        required: false
+        default: true
+      validate:
+        description: Run `claude plugin validate --strict`.
+        type: boolean
+        required: false
+        default: true
+
+permissions: {}
+
+jobs:
+  pytest:
+    name: pytest (${{ matrix.os }}, py${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(inputs.run-macos && '["ubuntu-latest","macos-latest"]' || '["ubuntu-latest"]') }}
+        python: ${{ fromJSON(inputs.python-versions) }}
+        # GitHub's Ubuntu image no longer offers Python 3.9; macOS (whose system
+        # python3 is 3.9) still covers it.
+        exclude:
+          - os: ubuntu-latest
+            python: "3.9"
+          # macOS runners are scarce and jobs are sometimes never picked up, so
+          # macOS runs only the version it exists for (system python3 is 3.9).
+          - os: macos-latest
+            python: "3.13"
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python ${{ matrix.python }}
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Install pytest (only)
+        run: |
+          python3 -m pip install --disable-pip-version-check --no-input \
+            "pytest==8.4.2; python_version < '3.10'" \
+            "pytest==9.2.0; python_version >= '3.10'"
+          python3 -m pytest --version
+
+      - name: Check jq is present
+        run: |
+          command -v jq
+          jq --version
+
+      - name: Assert macOS /bin/bash is 3.x
+        if: runner.os == 'macOS'
+        run: |
+          major="$(/bin/bash -c 'echo "${BASH_VERSINFO[0]}"')"
+          echo "/bin/bash version: $(/bin/bash -c 'echo "$BASH_VERSION"')"
+          if [ "$major" != "3" ]; then
+            echo "::error::Expected /bin/bash major version 3 on macOS, got ${major}"
+            exit 1
+          fi
+          # Tests can read this to know they run under the macOS system bash.
+          echo "PLUGIN_CI_BIN_BASH_MAJOR=3" >>"$GITHUB_ENV"
+
+      - name: Run tests
+        working-directory: ${{ inputs.plugin-path }}
+        env:
+          TEST_COMMAND: ${{ inputs.test-command }}
+        run: bash -c "$TEST_COMMAND"
+
+  validate:
+    name: claude plugin validate --strict
+    if: inputs.validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24.22.3"
+          package-manager-cache: false
+
+      - name: Install Claude Code CLI (pinned)
+        env:
+          CLAUDE_CODE_VERSION: ${{ inputs.claude-code-version }}
+          DISABLE_AUTOUPDATER: "1"
+        run: |
+          set -euo pipefail
+          if ! printf '%s' "$CLAUDE_CODE_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::claude-code-version must be an exact X.Y.Z version"
+            exit 1
+          fi
+          prefix="$RUNNER_TEMP/claude-cli"
+          npm install --global --prefix "$prefix" --no-audit --no-fund \
+            "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"
+          echo "$prefix/bin" >>"$GITHUB_PATH"
+
+      - name: Validate plugin
+        env:
+          PLUGIN_PATH: ${{ inputs.plugin-path }}
+          CLAUDE_CODE_VERSION: ${{ inputs.claude-code-version }}
+          DISABLE_AUTOUPDATER: "1"
+          DISABLE_TELEMETRY: "1"
+          CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
+        run: |
+          set -euo pipefail
+          # Empty HOME: validation needs no login, settings or credentials.
+          empty_home="$RUNNER_TEMP/empty-home"
+          mkdir -p "$empty_home"
+          export HOME="$empty_home"
+          installed="$(claude --version)"
+          echo "claude --version: $installed"
+          case "$installed" in
+            "$CLAUDE_CODE_VERSION"*) ;;
+            *)
+              echo "::error::Expected Claude Code $CLAUDE_CODE_VERSION"
+              exit 1
+              ;;
+          esac
+          claude plugin validate "$PLUGIN_PATH" --strict

@@ -1,0 +1,19 @@
+{
+  "name": "plugin-ci-fixture",
+  "version": "0.0.1",
+  "description": "Tiny fixture plugin used by the plugin-ci self-test workflow. It does nothing useful.",
+  "author": {
+    "name": "Alex"
+  },
+  "homepage": "https://github.com/alexaiarchitect/plugin-ci",
+  "repository": "https://github.com/alexaiarchitect/plugin-ci",
+  "license": "Apache-2.0",
+  "keywords": [
+    "fixture",
+    "ci"
+  ],
+  "icon": "./.claude-plugin/icon.png",
+  "network": {
+    "hosts": []
+  }
+}

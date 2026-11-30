@@ -1,0 +1,11 @@
+# zizmor config for plugin-ci itself (callers' own zizmor runs never load it).
+rules:
+  adhoc-packages:
+    ignore:
+      # `npm install --global @anthropic-ai/claude-code@X.Y.Z`: the version is
+      # validated as exact X.Y.Z, the package has no dependencies, and its only
+      # optional dependencies are the platform binaries pinned to the same exact
+      # version; npm checks registry integrity. A lockfile would have to live
+      # in every caller repo, which a reusable workflow cannot provide.
+      - plugin-test.yml
+      - plugin-eval-live.yml

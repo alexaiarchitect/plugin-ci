@@ -1,0 +1,223 @@
+# Reusable: static scanning of skills and hooks.
+#
+# Blocking: Cisco skill-scanner (offline analyzers + behavioral dataflow; no
+# LLM, VirusTotal, AI Defense or OSV, so nothing leaves the runner and no key
+# is needed). Rules-only scanning is a hygiene gate, not a malware verdict:
+# Cisco's own figures put rules alone at 7.7% of malicious skills caught at
+# HIGH.
+#
+# Optional, non-blocking: NVIDIA SkillSpector with --no-llm, installed only
+# from the NVIDIA GitHub release wheel with a hard-coded SHA-256 (the PyPI
+# name has had an OSV malicious-package advisory, MAL-2026-6561).
+#
+# Caller grants: contents: read, security-events: write (SARIF upload).
+name: skill-scan
+
+on:
+  workflow_call:
+    inputs:
+      scan-paths:
+        description: Space-separated paths to scan (each one that exists is scanned).
+        type: string
+        required: false
+        default: "skills hooks"
+      policy-file:
+        description: skill-scanner policy YAML, used when it exists.
+        type: string
+        required: false
+        default: ".skill-scanner-policy.yaml"
+      fail-on-severity:
+        description: Fail at or above this severity (critical, high, medium, low, info).
+        type: string
+        required: false
+        default: "high"
+      skillspector:
+        description: Also run NVIDIA SkillSpector (non-blocking).
+        type: boolean
+        required: false
+        default: false
+      upload-sarif:
+        description: Upload SARIF to GitHub code scanning.
+        type: boolean
+        required: false
+        default: true
+
+permissions: {}
+
+env:
+  SKILL_SCANNER_VERSION: "2.3.2"
+  SKILLSPECTOR_VERSION: "2.13.7"
+  # sha256 of skillspector-2.13.7-py3-none-any.whl, NVIDIA/SkillSpector release v2.13.7.
+  SKILLSPECTOR_WHEEL_SHA256: "e2356aa11f0d484f789543f25da6208fe2408641c8b16e7b59bc6600c5c39ffb"
+
+jobs:
+  paths:
+    name: Resolve scan paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      list: ${{ steps.split.outputs.list }}
+    steps:
+      - name: Split scan-paths into a JSON list
+        id: split
+        env:
+          SCAN_PATHS: ${{ inputs.scan-paths }}
+        run: |
+          python3 -I -c '
+          import json, os
+          paths = [p.rstrip("/") or "." for p in os.environ["SCAN_PATHS"].split()]
+          print("list=" + json.dumps(paths))
+          ' >>"$GITHUB_OUTPUT"
+
+  skill-scanner:
+    name: skill-scanner (${{ matrix.path }})
+    needs: paths
+    if: needs.paths.outputs.list != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      security-events: write # upload SARIF to code scanning
+    strategy:
+      fail-fast: false
+      matrix:
+        path: ${{ fromJSON(needs.paths.outputs.list) }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
+      - name: Install cisco-ai-skill-scanner
+        run: |
+          python3 -m pip install --disable-pip-version-check --no-input \
+            "cisco-ai-skill-scanner==${SKILL_SCANNER_VERSION}"
+          skill-scanner --version
+
+      - name: Scan
+        id: scan
+        env:
+          SCAN_PATH: ${{ matrix.path }}
+          POLICY_FILE: ${{ inputs.policy-file }}
+          FAIL_ON_SEVERITY: ${{ inputs.fail-on-severity }}
+        run: |
+          set -euo pipefail
+          case "$FAIL_ON_SEVERITY" in
+            critical | high | medium | low | info) ;;
+            *)
+              echo "::error::fail-on-severity must be one of critical, high, medium, low, info"
+              exit 1
+              ;;
+          esac
+          if [ ! -d "$SCAN_PATH" ]; then
+            echo "::notice::${SCAN_PATH} does not exist; nothing to scan."
+            exit 0
+          fi
+          sarif="$RUNNER_TEMP/skill-scanner.sarif"
+          # Expose the SARIF path only if the scanner actually wrote one.
+          trap 'if [ -s "$sarif" ]; then echo "sarif=$sarif" >>"$GITHUB_OUTPUT"; fi' EXIT
+          common=(--use-behavioral --lenient
+            --format summary --format sarif --output-sarif "$sarif"
+            --fail-on-severity "$FAIL_ON_SEVERITY")
+          if [ -f "$POLICY_FILE" ]; then
+            echo "Using policy file ${POLICY_FILE}"
+            common+=(--policy "$POLICY_FILE")
+          fi
+          if [ -n "$(find "$SCAN_PATH" -name SKILL.md -type f -print -quit)" ]; then
+            # A skills folder: every sub-folder holding SKILL.md is a skill.
+            cmd=(skill-scanner scan-all "$SCAN_PATH" --recursive)
+          elif [ -f "$SCAN_PATH/hooks.json" ]; then
+            # A plugin hooks folder has no SKILL.md. Lenient mode needs at
+            # least one metadata file, so hooks.json stands in for SKILL.md;
+            # the scripts next to it are still analyzed.
+            cmd=(skill-scanner scan "$SCAN_PATH" --skill-file hooks.json)
+          elif [ -n "$(find "$SCAN_PATH" -maxdepth 1 -name '*.md' -type f -print -quit)" ]; then
+            # Non-standard markdown skill (e.g. commands/*.md): lenient mode.
+            cmd=(skill-scanner scan "$SCAN_PATH")
+          else
+            echo "::warning::${SCAN_PATH} has no SKILL.md, hooks.json or *.md; skill-scanner cannot load it, skipping."
+            exit 0
+          fi
+          echo "+ ${cmd[*]} ${common[*]}"
+          "${cmd[@]}" "${common[@]}"
+
+      - name: Upload SARIF
+        if: always() && inputs.upload-sarif && steps.scan.outputs.sarif != ''
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: ${{ steps.scan.outputs.sarif }}
+          category: skill-scanner/${{ matrix.path }}
+
+  skillspector:
+    name: SkillSpector (${{ matrix.path }}, non-blocking)
+    needs: paths
+    if: inputs.skillspector && needs.paths.outputs.list != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    continue-on-error: true
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        path: ${{ fromJSON(needs.paths.outputs.list) }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
+      - name: Install SkillSpector from the NVIDIA release wheel (sha256 verified)
+        run: |
+          set -euo pipefail
+          wheel="skillspector-${SKILLSPECTOR_VERSION}-py3-none-any.whl"
+          dir="$RUNNER_TEMP/skillspector-dl"
+          mkdir -p "$dir"
+          curl -fsSL --proto '=https' --tlsv1.2 -o "$dir/$wheel" \
+            "https://github.com/NVIDIA/SkillSpector/releases/download/v${SKILLSPECTOR_VERSION}/${wheel}"
+          echo "${SKILLSPECTOR_WHEEL_SHA256}  $dir/$wheel" | sha256sum --check --strict -
+          python3 -m venv "$RUNNER_TEMP/skillspector-venv"
+          # Installs the verified local wheel; its dependencies resolve from PyPI.
+          "$RUNNER_TEMP/skillspector-venv/bin/python" -m pip install \
+            --disable-pip-version-check --no-input "$dir/$wheel"
+          "$RUNNER_TEMP/skillspector-venv/bin/skillspector" --version
+
+      - name: Scan (--no-llm)
+        id: scan
+        env:
+          SCAN_PATH: ${{ matrix.path }}
+        run: |
+          set -euo pipefail
+          if [ ! -d "$SCAN_PATH" ]; then
+            echo "::notice::${SCAN_PATH} does not exist; nothing to scan."
+            exit 0
+          fi
+          if [ -z "$(find "$SCAN_PATH" -name SKILL.md -type f -print -quit)" ]; then
+            echo "::notice::${SCAN_PATH} holds no SKILL.md; SkillSpector only scans skills, skipping."
+            exit 0
+          fi
+          sarif="$RUNNER_TEMP/skillspector.sarif"
+          trap 'if [ -s "$sarif" ]; then echo "sarif=$sarif" >>"$GITHUB_OUTPUT"; fi' EXIT
+          "$RUNNER_TEMP/skillspector-venv/bin/skillspector" scan "$SCAN_PATH" \
+            --recursive --no-llm --format sarif --output "$sarif"
+
+      # SkillSpector writes several SARIF runs per file, which code scanning
+      # rejects, so the report is kept as a workflow artifact instead.
+      - name: Upload report artifact
+        if: always() && steps.scan.outputs.sarif != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: skillspector-sarif-${{ strategy.job-index }}
+          path: ${{ steps.scan.outputs.sarif }}
+          retention-days: 14

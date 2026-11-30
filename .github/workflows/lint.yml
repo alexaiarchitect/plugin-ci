@@ -1,0 +1,206 @@
+# Reusable: shellcheck + shfmt, ruff, actionlint, zizmor (offline) and,
+# when the caller has a .pre-commit-config.yaml, `pre-commit run --all-files`.
+# Needs no secrets. Caller grants: contents: read.
+name: lint
+
+on:
+  workflow_call:
+    inputs:
+      shell-paths:
+        description: Space-separated paths searched for *.sh files.
+        type: string
+        required: false
+        default: "hooks tests"
+      python-paths:
+        description: Space-separated paths passed to ruff.
+        type: string
+        required: false
+        default: "."
+      run-pre-commit:
+        description: Run `pre-commit run --all-files` if .pre-commit-config.yaml exists.
+        type: boolean
+        required: false
+        default: true
+
+permissions: {}
+
+env:
+  SHFMT_VERSION: "3.14.1"
+  # sha256 of shfmt_v3.14.1_linux_amd64 (GitHub release asset digest).
+  SHFMT_SHA256: "76e77641faa025814b77f153b29796b8e6fa2fca03e0c76a691608b86c7ea7bf"
+  ACTIONLINT_VERSION: "1.7.12"
+  # sha256 of actionlint_1.7.12_linux_amd64.tar.gz (actionlint_1.7.12_checksums.txt).
+  ACTIONLINT_SHA256: "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+  RUFF_VERSION: "0.17.6"
+  ZIZMOR_VERSION: "1.33.1"
+  PRE_COMMIT_VERSION: "4.7.0"
+
+jobs:
+  shell:
+    name: shellcheck + shfmt
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install shfmt (checksum verified)
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/shfmt"
+          mkdir -p "$dir"
+          curl -fsSL --proto '=https' --tlsv1.2 -o "$dir/shfmt" \
+            "https://github.com/mvdan/sh/releases/download/v${SHFMT_VERSION}/shfmt_v${SHFMT_VERSION}_linux_amd64"
+          echo "${SHFMT_SHA256}  $dir/shfmt" | sha256sum --check --strict -
+          chmod +x "$dir/shfmt"
+          echo "$dir" >>"$GITHUB_PATH"
+
+      - name: Lint shell scripts
+        env:
+          SHELL_PATHS: ${{ inputs.shell-paths }}
+        run: |
+          set -euo pipefail
+          read -r -a candidates <<<"$SHELL_PATHS"
+          existing=()
+          for p in "${candidates[@]}"; do
+            if [ -e "$p" ]; then existing+=("$p"); fi
+          done
+          if [ "${#existing[@]}" -eq 0 ]; then
+            echo "::notice::None of the shell-paths exist (${SHELL_PATHS}); skipping."
+            exit 0
+          fi
+          mapfile -t files < <(find "${existing[@]}" -type f -name '*.sh' | sort)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::notice::No *.sh files under ${existing[*]}; skipping."
+            exit 0
+          fi
+          printf 'Checking %s\n' "${files[@]}"
+          shellcheck --version | sed -n '2p'
+          shfmt --version
+          status=0
+          shellcheck "${files[@]}" || status=1
+          shfmt -d "${files[@]}" || status=1
+          exit "$status"
+
+  python:
+    name: ruff
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
+      - name: Install ruff
+        run: python3 -m pip install --disable-pip-version-check --no-input "ruff==${RUFF_VERSION}"
+
+      - name: ruff check and ruff format --check
+        env:
+          PYTHON_PATHS: ${{ inputs.python-paths }}
+        run: |
+          set -euo pipefail
+          read -r -a paths <<<"$PYTHON_PATHS"
+          status=0
+          ruff check --output-format=github -- "${paths[@]}" || status=1
+          ruff format --check --diff -- "${paths[@]}" || status=1
+          exit "$status"
+
+  actions:
+    name: actionlint + zizmor
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
+      - name: Install actionlint (checksum verified)
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/actionlint"
+          mkdir -p "$dir"
+          tarball="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          curl -fsSL --proto '=https' --tlsv1.2 -o "$dir/$tarball" \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/${tarball}"
+          echo "${ACTIONLINT_SHA256}  $dir/$tarball" | sha256sum --check --strict -
+          tar -xzf "$dir/$tarball" -C "$dir" actionlint
+          echo "$dir" >>"$GITHUB_PATH"
+
+      - name: actionlint
+        # shellcheck (preinstalled on ubuntu) is picked up for run: scripts.
+        # The ignore covers the top-level `cache-mode` key (GitHub, Sept 2026)
+        # that actionlint <= 1.7.12 does not know yet; the OpenSSF Scorecard
+        # example workflow uses it.
+        run: actionlint -color -ignore 'unexpected key "cache-mode"'
+
+      - name: Install zizmor
+        run: python3 -m pip install --disable-pip-version-check --no-input "zizmor==${ZIZMOR_VERSION}"
+
+      - name: zizmor (offline audits, fails on findings)
+        run: zizmor --offline --no-progress --format=github .
+
+  pre-commit:
+    name: pre-commit
+    if: inputs.run-pre-commit
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Look for .pre-commit-config.yaml
+        id: detect
+        run: |
+          if [ -f .pre-commit-config.yaml ]; then
+            echo "present=true" >>"$GITHUB_OUTPUT"
+          else
+            echo "::notice::No .pre-commit-config.yaml; skipping pre-commit."
+            echo "present=false" >>"$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Python
+        if: steps.detect.outputs.present == 'true'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
+      - name: Install pre-commit (and pytest for the shared plugin-pytest hook)
+        if: steps.detect.outputs.present == 'true'
+        run: |
+          python3 -m pip install --disable-pip-version-check --no-input \
+            "pre-commit==${PRE_COMMIT_VERSION}" "pytest==9.2.0"
+
+      - name: Cache pre-commit environments
+        if: steps.detect.outputs.present == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/pre-commit
+          key: pre-commit-${{ runner.os }}-${{ env.PRE_COMMIT_VERSION }}-${{ hashFiles('.pre-commit-config.yaml') }}
+
+      - name: pre-commit run --all-files
+        if: steps.detect.outputs.present == 'true'
+        run: pre-commit run --all-files --show-diff-on-failure --color=always
