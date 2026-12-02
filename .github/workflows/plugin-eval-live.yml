@@ -46,10 +46,10 @@ on:
         required: false
         default: "3"
       claude-code-version:
-        description: Exact npm version of @anthropic-ai/claude-code.
+        description: Exact npm version (X.Y.Z) of @anthropic-ai/claude-code, or "latest".
         type: string
         required: false
-        default: "2.1.332"
+        default: "2.1.334"
     secrets:
       ANTHROPIC_API_KEY:
         description: Anthropic API key used by the eval runs.
@@ -92,18 +92,31 @@ jobs:
             exit 1
           }
           [ "$HAS_KEY" = "true" ] || fail "ANTHROPIC_API_KEY secret was not passed to this workflow"
-          printf '%s' "$CLAUDE_CODE_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || fail "claude-code-version must be X.Y.Z"
+          if [ "$CLAUDE_CODE_VERSION" != "latest" ]; then
+            printf '%s' "$CLAUDE_CODE_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || fail "claude-code-version must be X.Y.Z or latest"
+          fi
           printf '%s' "$MODEL" | grep -Eq '^[A-Za-z0-9._:-]+$' || fail "model has unexpected characters"
           printf '%s' "$JUDGE_MODEL" | grep -Eq '^[A-Za-z0-9._:-]+$' || fail "judge-model has unexpected characters"
           printf '%s' "$MAX_COST_USD" | grep -Eq '^[0-9]+(\.[0-9]+)?$' || fail "max-cost-usd must be a number"
           printf '%s' "$RUNS" | grep -Eq '^[1-9][0-9]*$' || fail "runs must be a positive integer"
 
       - name: Install Claude Code CLI (pinned)
+        id: cli
         env:
           CLAUDE_CODE_VERSION: ${{ inputs.claude-code-version }}
           DISABLE_AUTOUPDATER: "1"
         run: |
           set -euo pipefail
+          if [ "$CLAUDE_CODE_VERSION" = "latest" ]; then
+            # Resolved once, then installed and asserted as an exact version.
+            CLAUDE_CODE_VERSION="$(npm view @anthropic-ai/claude-code version)"
+            echo "claude-code-version latest resolves to ${CLAUDE_CODE_VERSION}"
+          fi
+          if ! printf '%s' "$CLAUDE_CODE_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::npm returned an unexpected version: ${CLAUDE_CODE_VERSION}"
+            exit 1
+          fi
+          echo "version=${CLAUDE_CODE_VERSION}" >>"$GITHUB_OUTPUT"
           prefix="$RUNNER_TEMP/claude-cli"
           npm install --global --prefix "$prefix" --no-audit --no-fund \
             "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"
@@ -117,10 +130,19 @@ jobs:
           JUDGE_MODEL: ${{ inputs.judge-model }}
           MAX_COST_USD: ${{ inputs.max-cost-usd }}
           RUNS: ${{ inputs.runs }}
+          CLAUDE_CODE_VERSION: ${{ steps.cli.outputs.version }}
           DISABLE_AUTOUPDATER: "1"
         run: |
           set -euo pipefail
-          claude --version
+          installed="$(claude --version)"
+          echo "claude --version: $installed"
+          case "$installed" in
+            "$CLAUDE_CODE_VERSION" | "$CLAUDE_CODE_VERSION "*) ;;
+            *)
+              echo "::error::Expected Claude Code $CLAUDE_CODE_VERSION"
+              exit 1
+              ;;
+          esac
           claude plugin eval "$PLUGIN_PATH" \
             --scaffold \
             --allow-tools Bash Write Edit \

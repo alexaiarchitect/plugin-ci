@@ -15,6 +15,31 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  unit-tests:
+    name: plugin-ci tests (pytest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
+      - name: Install pytest (only)
+        run: python3 -m pip install --disable-pip-version-check --no-input "pytest==9.2.0"
+
+      - name: pytest
+        run: python3 -m pytest -q
+
+  # python-versions: auto. The fixture's pyproject.toml says
+  # requires-python >= 3.9, so this resolves to macOS 3.9 + Ubuntu 3.13.
   plugin-test:
     uses: ./.github/workflows/plugin-test.yml # zizmor: ignore[self-repository]
     permissions:
@@ -22,12 +47,22 @@ jobs:
     with:
       plugin-path: tests/fixture-plugin
 
+  # An explicit list, as adopters pass it: Ubuntu 3.10 and 3.13, macOS 3.10.
+  plugin-test-explicit:
+    uses: ./.github/workflows/plugin-test.yml # zizmor: ignore[self-repository]
+    permissions:
+      contents: read
+    with:
+      plugin-path: tests/fixture-plugin
+      python-versions: '["3.10","3.13"]'
+      validate: false
+
+  # Default shell-paths: every tracked *.sh file outside tests/fixtures/.
   lint:
     uses: ./.github/workflows/lint.yml # zizmor: ignore[self-repository]
     permissions:
       contents: read
     with:
-      shell-paths: "hooks-precommit scripts tests/fixture-plugin/hooks"
       python-paths: "."
 
   skill-scan:
@@ -36,7 +71,9 @@ jobs:
       contents: read
       security-events: write # upload SARIF to code scanning
     with:
-      scan-paths: "tests/fixture-plugin/skills tests/fixture-plugin/hooks"
+      # The last path does not exist on purpose: it must be dropped with a
+      # notice in the paths job, not become a scanner job.
+      scan-paths: "tests/fixture-plugin/skills tests/fixture-plugin/hooks tests/fixture-plugin/commands"
       skillspector: true
       # Fork PRs get a read-only token, so code-scanning upload would fail.
       upload-sarif: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}

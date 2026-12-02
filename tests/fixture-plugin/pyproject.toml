@@ -1,0 +1,6 @@
+# Only here so plugin-ci's self-test resolves the Python matrix from
+# requires-python (python-versions: auto). The fixture is not a package.
+[project]
+name = "plugin-ci-fixture"
+version = "0.0.1"
+requires-python = ">=3.9"

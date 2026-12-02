@@ -1,0 +1,24 @@
+# ruff config for a Claude Code plugin repo, stamped from plugin-ci (only when
+# the repo had no ruff config). CI (lint.yml) and the pre-commit hooks both
+# read it. Without a config, ruff 0.17 applies its own much wider default rule
+# set; this file keeps to a modest, explicit one.
+#
+# No target-version on purpose: ruff then takes the oldest Python from
+# requires-python in pyproject.toml.
+
+line-length = 120
+# Test fixtures are inputs for the tests and are kept exactly as they are.
+extend-exclude = ["tests/fixtures"]
+# Apply the excludes also to files passed by name (pre-commit does that).
+force-exclude = true
+
+[lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+# Long lines left after formatting are mostly strings the tests pin.
+ignore = ["E501"]
+
+[format]
+# ruff also formats Python code blocks inside Markdown. Skill SKILL.md and
+# reference pages are product content with their own length limits, so they
+# are left alone. Remove this line if you want your Markdown formatted.
+exclude = ["*.md"]

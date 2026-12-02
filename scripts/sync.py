@@ -2,12 +2,20 @@
 """Stamp plugin-ci templates into a Claude Code plugin repository.
 
 Copies the caller CI workflow, Scorecard workflow, Dependabot config,
-pre-commit config and scanner starter configs into a target repo, replacing
-__PLUGIN_CI_SHA__ and __PLUGIN_CI_TAG__ with the plugin-ci commit and tag the
-target should pin. Prints a unified diff for every file.
+pre-commit config, scanner starter configs, a ruff config and an
+.editorconfig into a target repo, replacing __PLUGIN_CI_SHA__ and
+__PLUGIN_CI_TAG__ with the plugin-ci commit and tag the target should pin.
+Prints a unified diff for every file.
 
 Safe by default: without --apply nothing is written (dry run), and an existing
-file is never overwritten unless --force is given.
+file is never overwritten unless --force is given. `.editorconfig` is never
+overwritten, and `ruff.toml` is only written when the target has no ruff
+configuration at all.
+
+--update-pins moves an already-stamped repo to another plugin-ci release: it
+rewrites only the plugin-ci pins (`alexaiarchitect/plugin-ci/...@<sha> # <tag>`
+in .github/workflows/*.yml and the plugin-ci `rev:` line in
+.pre-commit-config.yaml) and leaves every other line alone.
 
 Standard library only; Python 3.9+.
 """
@@ -26,18 +34,44 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TEMPLATES = REPO_ROOT / "templates"
 
-# (template file, destination relative to the target repo root)
-MAPPING: list[tuple[str, str]] = [
-    ("caller-ci.yml", ".github/workflows/ci.yml"),
-    ("scorecard.yml", ".github/workflows/scorecard.yml"),
-    ("dependabot.yml", ".github/dependabot.yml"),
-    ("pre-commit-config.yaml", ".pre-commit-config.yaml"),
-    ("skill-scanner-policy.yaml", ".skill-scanner-policy.yaml"),
-    ("gitleaks.toml", ".gitleaks.toml"),
+# How an existing destination is treated.
+NORMAL = "normal"  # overwritten only with --force
+NEVER_OVERWRITE = "never-overwrite"  # created when missing, never replaced
+IF_NO_RUFF_CONFIG = "if-no-ruff-config"  # created only when ruff is not configured
+
+# (template file, destination relative to the target repo root, rule)
+MAPPING: list[tuple[str, str, str]] = [
+    ("caller-ci.yml", ".github/workflows/ci.yml", NORMAL),
+    ("scorecard.yml", ".github/workflows/scorecard.yml", NORMAL),
+    ("dependabot.yml", ".github/dependabot.yml", NORMAL),
+    ("pre-commit-config.yaml", ".pre-commit-config.yaml", NORMAL),
+    ("skill-scanner-policy.yaml", ".skill-scanner-policy.yaml", NORMAL),
+    ("skill_scannerrc.json", ".skill_scannerrc.json", NORMAL),
+    ("gitleaks.toml", ".gitleaks.toml", NORMAL),
+    ("ruff.toml", "ruff.toml", IF_NO_RUFF_CONFIG),
+    ("editorconfig", ".editorconfig", NEVER_OVERWRITE),
 ]
 
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+SHORT_SHA_RE = re.compile(r"^[0-9a-fA-F]{4,39}$")
 TAG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+# `uses: alexaiarchitect/plugin-ci/<path>@<40-hex> # <tag>` in a workflow.
+WORKFLOW_PIN_RE = re.compile(
+    r"(?P<head>alexaiarchitect/plugin-ci/[^\s@]+@)(?P<sha>[0-9a-f]{40})"
+    r"(?P<sep>[ \t]+#[ \t]*)(?P<tag>\S+)"
+)
+# `- repo: https://github.com/alexaiarchitect/plugin-ci` in .pre-commit-config.yaml.
+PRECOMMIT_REPO_RE = re.compile(
+    r"^\s*-?\s*repo:\s*['\"]?https://github\.com/alexaiarchitect/plugin-ci(?:\.git)?/?['\"]?"
+    r"\s*(?:#.*)?$"
+)
+ANY_REPO_RE = re.compile(r"^\s*-?\s*repo:\s")
+# `rev: <40-hex> # frozen: <tag>`; the comment may be missing.
+PRECOMMIT_REV_RE = re.compile(
+    r"^(?P<head>\s*rev:\s*)['\"]?(?P<sha>[0-9a-f]{40})['\"]?"
+    r"(?:[ \t]+#[ \t]*frozen:[ \t]*\S+)?[ \t]*$"
+)
 
 
 def _git(*args: str) -> str | None:
@@ -58,13 +92,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="sync.py",
         description=(
-            "Stamp plugin-ci templates into a plugin repo. Dry run by default; "
-            "prints a unified diff per file."
+            "Stamp plugin-ci templates into a plugin repo, or with --update-pins "
+            "move its plugin-ci pins to another release. Dry run by default "
+            "(nothing is written without --apply); prints a unified diff per file."
         ),
         epilog=(
             "Files: "
-            + ", ".join(dest for _, dest in MAPPING)
-            + ". Example: scripts/sync.py ../secret-guard --sha <40-hex> --tag v1.0.0"
+            + ", ".join(dest for _, dest, _ in MAPPING)
+            + ". Example: scripts/sync.py ../secret-guard --sha <40-hex> --tag v0.2.0"
         ),
     )
     parser.add_argument("target", type=Path, help="path to the plugin repository root")
@@ -84,10 +119,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="show what would change without writing (default)",
     )
     mode.add_argument("--apply", dest="apply", action="store_true", help="write the files")
-    parser.add_argument(
+    kind = parser.add_mutually_exclusive_group()
+    kind.add_argument(
         "--force",
         action="store_true",
-        help="overwrite files that already exist in the target",
+        help="overwrite stamped files that already exist (never .editorconfig or ruff.toml)",
+    )
+    kind.add_argument(
+        "--update-pins",
+        action="store_true",
+        help=(
+            "only rewrite the plugin-ci pins in .github/workflows/*.yml and the "
+            "plugin-ci rev in .pre-commit-config.yaml; every other line stays"
+        ),
     )
     parser.set_defaults(apply=False)
     return parser.parse_args(argv)
@@ -97,13 +141,19 @@ def resolve_pin(sha: str | None, tag: str | None) -> tuple[str, str]:
     sha = sha or _git("rev-parse", "HEAD")
     tag = tag or _git("describe", "--tags", "--exact-match", "HEAD")
     if not sha or not SHA_RE.match(sha):
+        hint = ""
+        if sha and SHORT_SHA_RE.match(sha):
+            hint = (
+                f"; {sha} looks like a short SHA, get the full one with "
+                f"`git rev-parse {sha}` in plugin-ci"
+            )
         raise SystemExit(
             "error: need a full 40-character lowercase plugin-ci commit SHA "
-            "(pass --sha, or run from a plugin-ci checkout with commits)"
+            "(pass --sha, or run from a plugin-ci checkout with commits)" + hint
         )
     if not tag or not TAG_RE.match(tag):
         raise SystemExit(
-            "error: need a plugin-ci tag such as v1.0.0 (pass --tag, or check out a tagged commit)"
+            "error: need a plugin-ci tag such as v0.2.0 (pass --tag, or check out a tagged commit)"
         )
     return sha, tag
 
@@ -113,17 +163,189 @@ def render(template: Path, sha: str, tag: str) -> str:
     return text.replace("__PLUGIN_CI_SHA__", sha).replace("__PLUGIN_CI_TAG__", tag)
 
 
+def _new_file_mode() -> int:
+    """0666 minus the process umask: the mode `open()` gives a new file."""
+    umask = os.umask(0)
+    os.umask(umask)
+    return 0o666 & ~umask
+
+
 def write_atomic(dest: Path, content: str) -> None:
+    """Replace dest atomically; keep its mode, or use the umask for a new file.
+
+    mkstemp creates 0600 files and os.replace keeps that mode, so the mode is
+    set explicitly before the rename.
+    """
+    mode = (dest.stat().st_mode & 0o7777) if dest.exists() else _new_file_mode()
     dest.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=".sync-", dir=str(dest.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
             handle.write(content)
+        os.chmod(tmp, mode)
         os.replace(tmp, dest)
     except BaseException:
         if os.path.exists(tmp):
             os.unlink(tmp)
         raise
+
+
+def symlink_in_path(target: Path, rel: str) -> str | None:
+    """Return the first symlink among target/rel and its parents below target."""
+    current = target
+    for part in Path(rel).parts:
+        current = current / part
+        if current.is_symlink():
+            return str(current.relative_to(target))
+    return None
+
+
+def ruff_config_file(target: Path) -> str | None:
+    """Name the file that already configures ruff in target, if any."""
+    for name in ("ruff.toml", ".ruff.toml"):
+        if (target / name).exists() or (target / name).is_symlink():
+            return name
+    pyproject = target / "pyproject.toml"
+    if pyproject.is_file():
+        text = pyproject.read_text(encoding="utf-8", errors="replace")
+        if re.search(r"^\s*\[\s*tool\.ruff\s*[\].]", text, re.M):
+            return "pyproject.toml"
+    return None
+
+
+def print_diff(old: str | None, new: str, rel: str) -> None:
+    diff = difflib.unified_diff(
+        [] if old is None else old.splitlines(keepends=True),
+        new.splitlines(keepends=True),
+        fromfile="/dev/null" if old is None else f"a/{rel}",
+        tofile=f"b/{rel}",
+    )
+    sys.stdout.writelines(diff)
+    print()
+
+
+def stamp(target: Path, sha: str, tag: str, apply: bool, force: bool) -> int:
+    counts = {"create": 0, "update": 0, "unchanged": 0, "skipped": 0}
+    for template_name, rel_dest, rule in MAPPING:
+        dest = target / rel_dest
+        link = symlink_in_path(target, rel_dest)
+        if link:
+            print(f"skip    {rel_dest}: {link} is a symlink, refusing to touch it")
+            counts["skipped"] += 1
+            continue
+        new = render(TEMPLATES / template_name, sha, tag)
+        old = dest.read_text(encoding="utf-8") if dest.exists() else None
+        if old == new:
+            print(f"same    {rel_dest}")
+            counts["unchanged"] += 1
+            continue
+        if rule == IF_NO_RUFF_CONFIG:
+            configured = ruff_config_file(target)
+            if configured:
+                print(f"skip    {rel_dest}: ruff is already configured in {configured}")
+                counts["skipped"] += 1
+                continue
+        if old is not None and rule == NEVER_OVERWRITE:
+            print(f"skip    {rel_dest}: exists and is never overwritten (merge by hand if needed)")
+            counts["skipped"] += 1
+            continue
+        if old is not None and not force:
+            print(f"skip    {rel_dest}: exists and differs (use --force to overwrite)")
+            counts["skipped"] += 1
+        else:
+            action = "create" if old is None else "update"
+            verb = action if apply else f"would {action}"
+            print(f"{verb}  {rel_dest}")
+            counts[action] += 1
+            if apply:
+                write_atomic(dest, new)
+        print_diff(old, new, rel_dest)
+
+    print(
+        "summary: {create} create, {update} update, {unchanged} unchanged, "
+        "{skipped} skipped".format(**counts)
+    )
+    if not apply and (counts["create"] or counts["update"]):
+        print("dry run: re-run with --apply to write these files")
+    return 0
+
+
+def rewrite_workflow_pins(text: str, sha: str, tag: str) -> tuple[str, int]:
+    """Rewrite every plugin-ci `@<sha> # <tag>` reference; return (text, count)."""
+    count = 0
+
+    def repl(match: re.Match[str]) -> str:
+        nonlocal count
+        count += 1
+        return f"{match.group('head')}{sha}{match.group('sep')}{tag}"
+
+    return WORKFLOW_PIN_RE.sub(repl, text), count
+
+
+def rewrite_precommit_rev(text: str, sha: str, tag: str) -> tuple[str, int]:
+    """Rewrite the rev line of the plugin-ci repo entry only; return (text, count)."""
+    lines = text.splitlines(keepends=True)
+    count = 0
+    in_plugin_ci = False
+    for index, line in enumerate(lines):
+        body = line.rstrip("\r\n")
+        if ANY_REPO_RE.match(body):
+            in_plugin_ci = bool(PRECOMMIT_REPO_RE.match(body))
+            continue
+        if not in_plugin_ci:
+            continue
+        match = PRECOMMIT_REV_RE.match(body)
+        if match:
+            ending = line[len(body) :]
+            lines[index] = f"{match.group('head')}{sha} # frozen: {tag}{ending}"
+            count += 1
+            in_plugin_ci = False
+    return "".join(lines), count
+
+
+def update_pins(target: Path, sha: str, tag: str, apply: bool) -> int:
+    candidates: list[str] = []
+    workflows = target / ".github" / "workflows"
+    if workflows.is_dir():
+        candidates += sorted(
+            str(p.relative_to(target)) for p in workflows.iterdir() if p.suffix in (".yml", ".yaml")
+        )
+    if (target / ".pre-commit-config.yaml").exists():
+        candidates.append(".pre-commit-config.yaml")
+
+    changed = pins = 0
+    for rel in candidates:
+        path = target / rel
+        link = symlink_in_path(target, rel)
+        if link:
+            print(f"skip    {rel}: {link} is a symlink, refusing to touch it")
+            continue
+        if not path.is_file():
+            continue
+        old = path.read_text(encoding="utf-8")
+        if rel == ".pre-commit-config.yaml":
+            new, count = rewrite_precommit_rev(old, sha, tag)
+        else:
+            new, count = rewrite_workflow_pins(old, sha, tag)
+        if not count:
+            continue
+        pins += count
+        if new == old:
+            print(f"same    {rel}: {count} pin(s) already at {tag}")
+            continue
+        changed += 1
+        verb = "update" if apply else "would update"
+        print(f"{verb}  {rel}: {count} pin(s)")
+        if apply:
+            write_atomic(path, new)
+        print_diff(old, new, rel)
+
+    if not pins:
+        print("no plugin-ci pins found (is this repo stamped? run without --update-pins first)")
+    print(f"summary: {changed} file(s) to change, {pins} pin(s) found")
+    if not apply and changed:
+        print("dry run: re-run with --apply to write these files")
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -139,49 +361,12 @@ def main(argv: list[str] | None = None) -> int:
 
     print(f"plugin-ci pin: {sha} ({tag})")
     print(f"target: {target}")
-    print("mode: " + ("apply" if args.apply else "dry run (nothing is written)"))
+    mode = "update pins only" if args.update_pins else "stamp templates"
+    print(f"mode: {mode}, " + ("apply" if args.apply else "dry run (nothing is written)"))
     print()
-
-    counts = {"create": 0, "update": 0, "unchanged": 0, "skipped": 0}
-    for template_name, rel_dest in MAPPING:
-        new = render(TEMPLATES / template_name, sha, tag)
-        dest = target / rel_dest
-        if dest.is_symlink():
-            print(f"skip    {rel_dest}: is a symlink, refusing to touch it")
-            counts["skipped"] += 1
-            continue
-        old = dest.read_text(encoding="utf-8") if dest.exists() else None
-        if old == new:
-            print(f"same    {rel_dest}")
-            counts["unchanged"] += 1
-            continue
-
-        diff = difflib.unified_diff(
-            [] if old is None else old.splitlines(keepends=True),
-            new.splitlines(keepends=True),
-            fromfile="/dev/null" if old is None else f"a/{rel_dest}",
-            tofile=f"b/{rel_dest}",
-        )
-        if old is not None and not args.force:
-            print(f"skip    {rel_dest}: exists and differs (use --force to overwrite)")
-            counts["skipped"] += 1
-        else:
-            action = "create" if old is None else "update"
-            verb = action if args.apply else f"would {action}"
-            print(f"{verb}  {rel_dest}")
-            counts[action] += 1
-            if args.apply:
-                write_atomic(dest, new)
-        sys.stdout.writelines(diff)
-        print()
-
-    print(
-        "summary: {create} create, {update} update, {unchanged} unchanged, "
-        "{skipped} skipped".format(**counts)
-    )
-    if not args.apply and (counts["create"] or counts["update"]):
-        print("dry run: re-run with --apply to write these files")
-    return 0
+    if args.update_pins:
+        return update_pins(target, sha, tag, args.apply)
+    return stamp(target, sha, tag, args.apply, args.force)
 
 
 if __name__ == "__main__":

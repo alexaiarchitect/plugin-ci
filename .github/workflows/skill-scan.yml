@@ -10,6 +10,10 @@
 # from the NVIDIA GitHub release wheel with a hard-coded SHA-256 (the PyPI
 # name has had an OSV malicious-package advisory, MAL-2026-6561).
 #
+# The skill-scanner SARIF is filtered before upload: suppressed results and
+# results below sarif-min-level stay out of the Security tab. The scanner's own
+# exit code (fail-on-severity) still decides whether the job fails.
+#
 # Caller grants: contents: read, security-events: write (SARIF upload).
 name: skill-scan
 
@@ -17,7 +21,7 @@ on:
   workflow_call:
     inputs:
       scan-paths:
-        description: Space-separated paths to scan (each one that exists is scanned).
+        description: Space-separated paths to scan; a path that does not exist is dropped with a notice.
         type: string
         required: false
         default: "skills hooks"
@@ -41,6 +45,14 @@ on:
         type: boolean
         required: false
         default: true
+      sarif-min-level:
+        description: >-
+          Lowest SARIF level uploaded to code scanning: note (everything),
+          warning or error. Suppressed results are never uploaded. Does not
+          change what fails the job (that is fail-on-severity).
+        type: string
+        required: false
+        default: "warning"
 
 permissions: {}
 
@@ -55,20 +67,46 @@ jobs:
     name: Resolve scan paths
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    permissions: {}
+    permissions:
+      contents: read
     outputs:
       list: ${{ steps.split.outputs.list }}
     steps:
-      - name: Split scan-paths into a JSON list
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Tested by tests/test_skill_scan_scripts.py, which runs this exact script.
+      - name: Keep the scan-paths that exist
         id: split
         env:
           SCAN_PATHS: ${{ inputs.scan-paths }}
+        shell: python3 -I {0}
         run: |
-          python3 -I -c '
-          import json, os
-          paths = [p.rstrip("/") or "." for p in os.environ["SCAN_PATHS"].split()]
-          print("list=" + json.dumps(paths))
-          ' >>"$GITHUB_OUTPUT"
+          import json
+          import os
+
+          kept = []
+          for raw in os.environ.get("SCAN_PATHS", "").split():
+              path = raw.rstrip("/") or "."
+              if not os.path.exists(path):
+                  print(f"::notice::Scan path {path} does not exist; not scanning it.")
+              elif not os.path.isdir(path):
+                  print(f"::notice::Scan path {path} is not a directory; not scanning it.")
+              elif path not in kept:
+                  kept.append(path)
+          if kept:
+              print("Scanning: " + ", ".join(kept))
+          else:
+              print("::notice::None of the scan-paths exist; the scanner jobs are skipped.")
+          line = "list=" + json.dumps(kept)
+          output = os.environ.get("GITHUB_OUTPUT")
+          if output:
+              with open(output, "a", encoding="utf-8") as handle:
+                  handle.write(line + "\n")
+          else:
+              print(line)
 
   skill-scanner:
     name: skill-scanner (${{ matrix.path }})
@@ -119,6 +157,15 @@ jobs:
             echo "::notice::${SCAN_PATH} does not exist; nothing to scan."
             exit 0
           fi
+          # The policy template suppresses the bytecode rules for __pycache__,
+          # because local test runs leave .pyc files there. Committed bytecode
+          # is never expected in a plugin, so it fails here instead.
+          bytecode="$(git ls-files -- "$SCAN_PATH" | grep -E '(^|/)__pycache__/|\.py[co]$' || true)"
+          if [ -n "$bytecode" ]; then
+            echo "::error::Python bytecode is committed under ${SCAN_PATH}; remove it from git (and add __pycache__/ to .gitignore):"
+            printf '%s\n' "$bytecode" | sed 's/^/  /'
+            exit 1
+          fi
           sarif="$RUNNER_TEMP/skill-scanner.sarif"
           # Expose the SARIF path only if the scanner actually wrote one.
           trap 'if [ -s "$sarif" ]; then echo "sarif=$sarif" >>"$GITHUB_OUTPUT"; fi' EXIT
@@ -129,8 +176,15 @@ jobs:
             echo "Using policy file ${POLICY_FILE}"
             common+=(--policy "$POLICY_FILE")
           fi
-          if [ -n "$(find "$SCAN_PATH" -name SKILL.md -type f -print -quit)" ]; then
-            # A skills folder: every sub-folder holding SKILL.md is a skill.
+          all_skills="$(find "$SCAN_PATH" -name SKILL.md -type f | wc -l)"
+          direct_skills="$(find "$SCAN_PATH" -mindepth 2 -maxdepth 2 -name SKILL.md -type f | wc -l)"
+          if [ "$all_skills" -gt 0 ] && [ "$all_skills" -eq "$direct_skills" ]; then
+            # The usual layout, <path>/<skill>/SKILL.md: scan-all finds every
+            # skill without --recursive, which would also treat each
+            # references/ folder as a skill and log three lines per folder.
+            cmd=(skill-scanner scan-all "$SCAN_PATH")
+          elif [ "$all_skills" -gt 0 ]; then
+            # Skills nested deeper (or SKILL.md at the path itself).
             cmd=(skill-scanner scan-all "$SCAN_PATH" --recursive)
           elif [ -f "$SCAN_PATH/hooks.json" ]; then
             # A plugin hooks folder has no SKILL.md. Lenient mode needs at
@@ -147,26 +201,87 @@ jobs:
           echo "+ ${cmd[*]} ${common[*]}"
           "${cmd[@]}" "${common[@]}"
 
-      - name: Upload SARIF
+      # Shapes only what reaches the Security tab: skill-scanner 2.3.2 writes a
+      # policy-suppressed finding into SARIF with a `suppressions` entry, which
+      # code scanning shows as an open alert, and most of its results on a real
+      # plugin are note-level manifest hints. Tested by
+      # tests/test_skill_scan_scripts.py, which runs this exact script.
+      - name: Filter SARIF for code scanning
+        id: filtered
         if: always() && inputs.upload-sarif && steps.scan.outputs.sarif != ''
+        env:
+          SARIF_IN: ${{ steps.scan.outputs.sarif }}
+          SARIF_MIN_LEVEL: ${{ inputs.sarif-min-level }}
+        shell: python3 -I {0}
+        run: |
+          import json
+          import os
+          import sys
+
+          RANK = {"none": 0, "note": 1, "warning": 2, "error": 3}
+          min_level = os.environ.get("SARIF_MIN_LEVEL", "").strip()
+          if min_level not in ("note", "warning", "error"):
+              print(f"::error::sarif-min-level must be note, warning or error, got {min_level!r}")
+              sys.exit(1)
+          source = os.environ["SARIF_IN"]
+          with open(source, encoding="utf-8") as handle:
+              doc = json.load(handle)
+
+          kept = suppressed = below = 0
+          for run in doc.get("runs") or []:
+              rules = ((run.get("tool") or {}).get("driver") or {}).get("rules") or []
+              by_id = {rule.get("id"): rule for rule in rules if isinstance(rule, dict)}
+              results = []
+              for result in run.get("results") or []:
+                  if result.get("suppressions"):
+                      suppressed += 1
+                      continue
+                  level = result.get("level")
+                  if level not in RANK:
+                      rule = by_id.get(result.get("ruleId"))
+                      index = result.get("ruleIndex")
+                      if rule is None and isinstance(index, int) and 0 <= index < len(rules):
+                          rule = rules[index]
+                      level = ((rule or {}).get("defaultConfiguration") or {}).get("level")
+                  if level not in RANK:
+                      level = "warning"
+                  if min_level != "note" and RANK[level] < RANK[min_level]:
+                      below += 1
+                      continue
+                  results.append(result)
+                  kept += 1
+              run["results"] = results
+
+          target = os.path.splitext(source)[0] + ".upload.sarif"
+          with open(target, "w", encoding="utf-8") as handle:
+              json.dump(doc, handle)
+          print(
+              f"SARIF for code scanning: {kept} kept, {suppressed} dropped as suppressed, "
+              f"{below} dropped below {min_level} (sarif-min-level)."
+          )
+          output = os.environ.get("GITHUB_OUTPUT")
+          if output:
+              with open(output, "a", encoding="utf-8") as handle:
+                  handle.write(f"sarif={target}\n")
+
+      - name: Upload SARIF
+        if: always() && inputs.upload-sarif && steps.filtered.outputs.sarif != ''
         uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
-          sarif_file: ${{ steps.scan.outputs.sarif }}
+          sarif_file: ${{ steps.filtered.outputs.sarif }}
           category: skill-scanner/${{ matrix.path }}
 
   skillspector:
-    name: SkillSpector (${{ matrix.path }}, non-blocking)
+    # One job with a fixed name (a skipped matrix job would show its raw
+    # expression as its name) that scans every resolved path in turn.
+    name: SkillSpector (non-blocking)
     needs: paths
     if: inputs.skillspector && needs.paths.outputs.list != '[]'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     continue-on-error: true
     permissions:
       contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        path: ${{ fromJSON(needs.paths.outputs.list) }}
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -193,31 +308,38 @@ jobs:
             --disable-pip-version-check --no-input "$dir/$wheel"
           "$RUNNER_TEMP/skillspector-venv/bin/skillspector" --version
 
-      - name: Scan (--no-llm)
+      - name: Scan each path (--no-llm)
         id: scan
         env:
-          SCAN_PATH: ${{ matrix.path }}
+          SCAN_PATHS_JSON: ${{ needs.paths.outputs.list }}
         run: |
           set -euo pipefail
-          if [ ! -d "$SCAN_PATH" ]; then
-            echo "::notice::${SCAN_PATH} does not exist; nothing to scan."
-            exit 0
-          fi
-          if [ -z "$(find "$SCAN_PATH" -name SKILL.md -type f -print -quit)" ]; then
-            echo "::notice::${SCAN_PATH} holds no SKILL.md; SkillSpector only scans skills, skipping."
-            exit 0
-          fi
-          sarif="$RUNNER_TEMP/skillspector.sarif"
-          trap 'if [ -s "$sarif" ]; then echo "sarif=$sarif" >>"$GITHUB_OUTPUT"; fi' EXIT
-          "$RUNNER_TEMP/skillspector-venv/bin/skillspector" scan "$SCAN_PATH" \
-            --recursive --no-llm --format sarif --output "$sarif"
+          out="$RUNNER_TEMP/skillspector-sarif"
+          mkdir -p "$out"
+          echo "dir=$out" >>"$GITHUB_OUTPUT"
+          status=0
+          index=0
+          while IFS= read -r path; do
+            index=$((index + 1))
+            if [ -z "$(find "$path" -name SKILL.md -type f -print -quit)" ]; then
+              echo "::notice::${path} holds no SKILL.md; SkillSpector only scans skills, skipping."
+              continue
+            fi
+            # One file per path: <n>-<path with / turned into _>.sarif
+            name="${index}-$(printf '%s' "$path" | tr -c 'A-Za-z0-9._-' '_').sarif"
+            echo "+ skillspector scan ${path} --recursive --no-llm"
+            "$RUNNER_TEMP/skillspector-venv/bin/skillspector" scan "$path" \
+              --recursive --no-llm --format sarif --output "$out/$name" || status=1
+          done < <(jq -r '.[]' <<<"$SCAN_PATHS_JSON")
+          exit "$status"
 
       # SkillSpector writes several SARIF runs per file, which code scanning
-      # rejects, so the report is kept as a workflow artifact instead.
+      # rejects, so the reports are kept as one workflow artifact instead.
       - name: Upload report artifact
-        if: always() && steps.scan.outputs.sarif != ''
+        if: always() && steps.scan.outputs.dir != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: skillspector-sarif-${{ strategy.job-index }}
-          path: ${{ steps.scan.outputs.sarif }}
+          name: skillspector-sarif
+          path: ${{ steps.scan.outputs.dir }}
+          if-no-files-found: ignore
           retention-days: 14

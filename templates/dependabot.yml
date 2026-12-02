@@ -25,3 +25,15 @@ updates:
         patterns: ["*"]
     commit-message:
       prefix: ci
+
+  # Enable when the repo pins Python packages Dependabot can read (for example
+  # a test extra such as pytest in pyproject.toml, or a requirements file);
+  # plugin-ci's own workflows install their tools at pinned versions already.
+  # - package-ecosystem: pip
+  #   directory: /
+  #   schedule:
+  #     interval: weekly
+  #   cooldown:
+  #     default-days: 7
+  #   commit-message:
+  #     prefix: deps

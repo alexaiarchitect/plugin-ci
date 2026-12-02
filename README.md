@@ -20,7 +20,7 @@ listed under "Caller permissions".
 
 | Workflow | What it runs | Blocking | Caller permissions |
 |---|---|---|---|
-| `plugin-test.yml` | pytest on ubuntu-latest and macos-latest across the Python versions you list (installs only `pytest`); asserts `/bin/bash` is 3.x on macOS and exports `PLUGIN_CI_BIN_BASH_MAJOR=3`; checks `jq`; installs the Claude Code CLI at an exact version and runs `claude plugin validate <path> --strict` with an empty `HOME` and auto-update off | yes | `contents: read` |
+| `plugin-test.yml` | pytest on ubuntu-latest and macos-latest for the Python versions resolved from your inputs (installs only `pytest`); asserts `/bin/bash` is 3.x on macOS and exports `PLUGIN_CI_BIN_BASH_MAJOR=3`; checks `jq`; installs the Claude Code CLI at an exact version and runs `claude plugin validate <path> --strict` with an empty `HOME` and auto-update off | yes | `contents: read` |
 | `lint.yml` | shellcheck + `shfmt -d` on `*.sh`; `ruff check` + `ruff format --check`; actionlint; zizmor (offline audits, fails on findings); `pre-commit run --all-files` when `.pre-commit-config.yaml` exists | yes | `contents: read` |
 | `skill-scan.yml` | Cisco skill-scanner (offline analyzers + behavioral) per scan path, SARIF per path; optional NVIDIA SkillSpector `--no-llm` | skill-scanner yes, SkillSpector no | `contents: read`, `security-events: write` |
 | `secret-scan.yml` | gitleaks over the full git history, SARIF; Betterleaks as a second opinion | gitleaks yes, Betterleaks no | `contents: read`, `security-events: write` |
@@ -31,8 +31,9 @@ listed under "Caller permissions".
 | Input | Type | Default | Meaning |
 |---|---|---|---|
 | `plugin-path` | string | `"."` | Plugin root (holds `.claude-plugin/plugin.json`); tests run from here |
-| `python-versions` | string (JSON array) | `'["3.9","3.13"]'` | Python versions in the pytest matrix (with the defaults, 3.9 runs on macOS only because the Ubuntu image no longer offers it, and 3.13 runs on Ubuntu only to keep the scarce macOS runners to one job) |
-| `claude-code-version` | string | `"2.1.332"` | Exact `@anthropic-ai/claude-code` version (must be `X.Y.Z`) |
+| `python-versions` | string | `"auto"` | `auto`, or a JSON array such as `'["3.10","3.13"]'`; see "How the Python matrix is resolved" |
+| `macos-python` | string | `""` | The one Python version run on macOS; empty means the first entry of the resolved list |
+| `claude-code-version` | string | `"2.1.334"` | Exact `@anthropic-ai/claude-code` version (`X.Y.Z`), or `latest` |
 | `test-command` | string | `"python3 -m pytest tests -q"` | Test command, run with bash in `plugin-path` |
 | `run-macos` | boolean | `true` | Also run on macos-latest (bash 3.2 at `/bin/bash`) |
 | `validate` | boolean | `true` | Run `claude plugin validate --strict` |
@@ -40,34 +41,92 @@ listed under "Caller permissions".
 pytest is `8.4.2` on Python 3.9 (the last release that supports it) and
 `9.2.0` on 3.10+. Node for the CLI install is pinned to `24.22.3`.
 
+**`claude-code-version`.** `latest` is resolved at run time with
+`npm view @anthropic-ai/claude-code version`; the log prints the version it
+resolved to, and that exact version is installed and checked against
+`claude --version`. Dependabot cannot bump a workflow input, so a caller
+either passes `latest` (validation follows the CLI your users get, and a new
+CLI release can turn CI red without a commit) or bumps the exact version by
+hand. The same input with the same rules exists in `plugin-eval-live.yml`.
+
+#### How the Python matrix is resolved
+
+A small first job (`Resolve Python matrix`) reads the inputs and prints the
+matrix it builds:
+
+1. `python-versions: auto` (the default): the floor is read from
+   `requires-python` in the `[project]` table of `<plugin-path>/pyproject.toml`.
+   `>=3.10`, `>=3.10,<4`, `~=3.10` and `==3.10.*` are understood. With no
+   file, no key or another form, the floor is 3.9 and a notice says so. The
+   list is `[floor, "3.13"]`, or just `[floor]` when the floor is 3.13 or
+   higher.
+2. A JSON array is used as given. Each entry must be a quoted version such as
+   `"3.12"`; anything else fails the job with an `::error::` line.
+3. Ubuntu runs every version in the list from 3.10 up (GitHub's Ubuntu image
+   no longer offers older ones). If that leaves Ubuntu with nothing, a notice
+   says so.
+4. macOS (when `run-macos` is true) runs exactly one version, because macOS
+   runners are scarce: `macos-python`, else the first entry of the list.
+
+| Input | Ubuntu | macOS |
+|---|---|---|
+| `auto`, `requires-python = ">=3.9"` or no `pyproject.toml` | 3.13 | 3.9 |
+| `auto`, `requires-python = ">=3.10"` | 3.10, 3.13 | 3.10 |
+| `auto`, `requires-python = ">=3.13"` | 3.13 | 3.13 |
+| `'["3.10","3.13"]'` | 3.10, 3.13 | 3.10 |
+| `'["3.11","3.12"]'`, `macos-python: "3.12"` | 3.11, 3.12 | 3.12 |
+| `'["3.9"]'` | none (notice) | 3.9 |
+
+The macOS job uses the Python that `actions/setup-python` installs, not the
+system `python3`; `/bin/bash` is still the system bash 3.2.
+
 ### `lint.yml` inputs
 
 | Input | Type | Default | Meaning |
 |---|---|---|---|
-| `shell-paths` | string | `"hooks tests"` | Space-separated paths searched for `*.sh`; missing paths and no files are skipped with a notice |
+| `shell-paths` | string | `""` | Empty: every `*.sh` file tracked by git. Otherwise space-separated paths searched for `*.sh`; missing paths and no files are skipped with a notice |
+| `shell-exclude` | string | `"^tests/fixtures/"` | Extended regex (`grep -E`); `*.sh` paths that match are not checked. Empty excludes nothing |
 | `python-paths` | string | `"."` | Space-separated paths for ruff |
+| `run-ruff` | boolean | `true` | Run the ruff job |
+| `ruff-format-check` | boolean | `true` | Run `ruff format --check` in the ruff job |
 | `run-pre-commit` | boolean | `true` | Run pre-commit if `.pre-commit-config.yaml` exists (cache: `~/.cache/pre-commit`) |
+| `pre-commit-skip` | string | `"plugin-pytest,plugin-validate,skill-scanner"` | Hook ids passed to pre-commit as `SKIP`, because `plugin-test.yml` and `skill-scan.yml` already run those checks. Empty skips nothing. pytest is installed for the job only when `plugin-pytest` is not skipped |
 
 Tool versions: shfmt 3.14.1 and actionlint 1.7.12 (release binaries, SHA-256
 verified), ruff 0.17.6, zizmor 1.33.1, pre-commit 4.7.0 (pip, exact versions),
-shellcheck as preinstalled on ubuntu-latest. actionlint ignores only the
-`unexpected key "cache-mode"` finding, because the Scorecard template uses that
-new top-level key and actionlint 1.7.12 does not know it yet.
+shellcheck as preinstalled on ubuntu-latest, run with `--external-sources` so
+a script may `source` a file that is not checked itself.
+
+ruff uses your repository's ruff configuration. Without one, ruff 0.17 applies
+its own default rule set, which is much wider than older ruff defaults; see
+"First adoption".
+
+actionlint ignores only the `unexpected key "cache-mode"` finding, because the
+Scorecard template uses that new top-level key and actionlint 1.7.12 (the
+newest release on 2026-12-02) does not know it yet. If you run plain
+`actionlint` locally, pass the same flag:
+`actionlint -ignore 'unexpected key "cache-mode"'`.
 
 ### `skill-scan.yml` inputs
 
 | Input | Type | Default | Meaning |
 |---|---|---|---|
-| `scan-paths` | string | `"skills hooks"` | Space-separated paths; each one that exists is scanned in its own matrix job |
+| `scan-paths` | string | `"skills hooks"` | Space-separated paths, each scanned in its own matrix job. A path that does not exist is dropped with a notice; if none remain, the scanner jobs are skipped |
 | `policy-file` | string | `".skill-scanner-policy.yaml"` | skill-scanner policy, used when the file exists |
 | `fail-on-severity` | string | `"high"` | Fail at or above `critical`, `high`, `medium`, `low` or `info` |
 | `skillspector` | boolean | `false` | Also run NVIDIA SkillSpector (non-blocking) |
 | `upload-sarif` | boolean | `true` | Upload SARIF to code scanning |
+| `sarif-min-level` | string | `"warning"` | Lowest SARIF level uploaded: `note` (everything), `warning` or `error` |
 
 How each path is scanned by skill-scanner 2.3.2 (`--use-behavioral --lenient`,
 never `--use-llm`, `--use-virustotal`, `--use-aidefense` or `--use-osv`):
 
-- a folder that contains any `SKILL.md`: `skill-scanner scan-all <path> --recursive`;
+- a folder whose skills all sit at `<path>/<skill>/SKILL.md`:
+  `skill-scanner scan-all <path>`. Without `--recursive` the scanner finds the
+  same skills and findings and does not treat each `references/` folder as a
+  skill (which logged three lines per folder);
+- a folder with `SKILL.md` deeper down (or at the path itself):
+  `skill-scanner scan-all <path> --recursive`;
 - a plugin `hooks/` folder (no `SKILL.md`, has `hooks.json`):
   `skill-scanner scan <path> --skill-file hooks.json`. Lenient mode needs at
   least one metadata file, so `hooks.json` stands in for `SKILL.md`; the
@@ -77,14 +136,29 @@ never `--use-llm`, `--use-virustotal`, `--use-aidefense` or `--use-osv`):
   `skill-scanner scan <path>` in lenient mode;
 - anything else is skipped with a warning.
 
-The SARIF category is `skill-scanner/<path>`, one per scan path. SkillSpector's
-report is kept as a workflow artifact (`skillspector-sarif-<n>`), because its
-SARIF holds several runs per file and code scanning rejects that.
+Committed Python bytecode (`__pycache__/` or `*.pyc` tracked by git) under a
+scan path fails the scan before the scanner runs; see "Expected scanner noise
+on real plugins" for why.
+
+**What reaches the Security tab.** Before upload, a step removes from the
+SARIF every result that carries a `suppressions` entry (skill-scanner writes
+policy-suppressed findings into SARIF that way, and code scanning would show
+them as open alerts) and every result below `sarif-min-level` (the result's
+`level`, else its rule's default level, else `warning`). It prints how many
+results were kept and dropped. This only shapes the upload: whether the job
+fails is decided by the scanner's own exit code and `fail-on-severity`. Pass
+`sarif-min-level: note` to upload note-level results too.
+
+The SARIF category is `skill-scanner/<path>`, one per scan path. SkillSpector
+runs as one job, `SkillSpector (non-blocking)`, that scans each path holding a
+`SKILL.md` and keeps the reports as one workflow artifact
+(`skillspector-sarif`), because its SARIF holds several runs per file and code
+scanning rejects that.
 
 SkillSpector 2.13.7 is installed only from the NVIDIA GitHub release wheel,
 checked against a hard-coded SHA-256, never by name from PyPI: the PyPI name has
 an OSV malicious-package advisory (MAL-2026-6561). Its dependencies still
-resolve from PyPI. It only scans paths that contain a `SKILL.md`.
+resolve from PyPI.
 
 **Be honest about what this gate is.** Rules-only skill scanning is a hygiene
 gate, not a malware verdict. Cisco's own measured figures: rules alone catch
@@ -115,7 +189,7 @@ stays off, so no found secret is ever sent anywhere. Changes to
 | `judge-model` | string | `"claude-sonnet-5-5"` |
 | `max-cost-usd` | string | `"10"` |
 | `runs` | string | `"3"` |
-| `claude-code-version` | string | `"2.1.332"` |
+| `claude-code-version` | string | `"2.1.334"` (exact `X.Y.Z`, or `latest`) |
 
 Optional secret: `ANTHROPIC_API_KEY`. The job runs
 `claude plugin eval <path> --scaffold --allow-tools Bash Write Edit --trust-plugin --runs N --ablation with-without --model M --judge-model J --threshold 0.8 --max-cost-usd C --no-publish --json results.json`
@@ -131,7 +205,7 @@ To enable live evals later, in the plugin repo:
 
    ```yaml
    live-eval:
-     uses: alexaiarchitect/plugin-ci/.github/workflows/plugin-eval-live.yml@<sha> # vX.Y.Z
+     uses: alexaiarchitect/plugin-ci/.github/workflows/plugin-eval-live.yml@<sha> # v0.2.0
      permissions:
        contents: read
      secrets:
@@ -144,6 +218,7 @@ The cost ceiling is enforced by the CLI (`--max-cost-usd`, exit 2 when hit).
 
 The thin caller (`templates/caller-ci.yml`) pins plugin-ci by full commit SHA
 with the tag as a comment; Dependabot (`github-actions` ecosystem) bumps it.
+Releases are tagged `vMAJOR.MINOR.PATCH`; this README describes `v0.2.0`.
 
 ```yaml
 name: ci
@@ -160,22 +235,22 @@ concurrency:
   cancel-in-progress: true
 jobs:
   plugin-test:
-    uses: alexaiarchitect/plugin-ci/.github/workflows/plugin-test.yml@<40-char sha> # v1.0.0
+    uses: alexaiarchitect/plugin-ci/.github/workflows/plugin-test.yml@<40-char sha> # v0.2.0
     permissions:
       contents: read
   lint:
-    uses: alexaiarchitect/plugin-ci/.github/workflows/lint.yml@<40-char sha> # v1.0.0
+    uses: alexaiarchitect/plugin-ci/.github/workflows/lint.yml@<40-char sha> # v0.2.0
     permissions:
       contents: read
   skill-scan:
-    uses: alexaiarchitect/plugin-ci/.github/workflows/skill-scan.yml@<40-char sha> # v1.0.0
+    uses: alexaiarchitect/plugin-ci/.github/workflows/skill-scan.yml@<40-char sha> # v0.2.0
     permissions:
       contents: read
       security-events: write
     with:
       upload-sarif: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
   secret-scan:
-    uses: alexaiarchitect/plugin-ci/.github/workflows/secret-scan.yml@<40-char sha> # v1.0.0
+    uses: alexaiarchitect/plugin-ci/.github/workflows/secret-scan.yml@<40-char sha> # v0.2.0
     permissions:
       contents: read
       security-events: write
@@ -188,28 +263,97 @@ whose token is read-only.
 
 ### Stamping the templates with `scripts/sync.py`
 
+Dry run is the default: without `--apply`, `sync.py` only prints what it would
+write, as diffs, and writes nothing.
+
 ```sh
-python3 scripts/sync.py ../my-plugin --sha <plugin-ci commit sha> --tag v1.0.0           # dry run: prints diffs
-python3 scripts/sync.py ../my-plugin --sha <plugin-ci commit sha> --tag v1.0.0 --apply   # writes new files
-python3 scripts/sync.py ../my-plugin --sha <sha> --tag v1.0.1 --apply --force            # also overwrites existing files
+python3 scripts/sync.py ../my-plugin --sha <plugin-ci commit sha> --tag v0.2.0           # dry run: prints diffs
+python3 scripts/sync.py ../my-plugin --sha <plugin-ci commit sha> --tag v0.2.0 --apply   # writes missing files
+python3 scripts/sync.py ../my-plugin --sha <sha> --tag v0.2.0 --apply --force            # also overwrites existing files
+python3 scripts/sync.py ../my-plugin --sha <sha> --tag v0.2.0 --update-pins --apply      # moves only the plugin-ci pins
 ```
 
-Without `--sha`/`--tag` it uses this checkout's `HEAD` and its exact tag.
+Without `--sha`/`--tag` it uses this checkout's `HEAD` and its exact tag. A
+short SHA is refused; `git rev-parse <short>` in plugin-ci gives the full one.
+New files get normal permissions (0666 minus your umask); an overwritten file
+keeps its mode. Symlinks in the target are never followed or replaced.
 It writes:
 
-| Template | Destination |
-|---|---|
-| `templates/caller-ci.yml` | `.github/workflows/ci.yml` |
-| `templates/scorecard.yml` | `.github/workflows/scorecard.yml` |
-| `templates/dependabot.yml` | `.github/dependabot.yml` |
-| `templates/pre-commit-config.yaml` | `.pre-commit-config.yaml` |
-| `templates/skill-scanner-policy.yaml` | `.skill-scanner-policy.yaml` |
-| `templates/gitleaks.toml` | `.gitleaks.toml` |
+| Template | Destination | When it exists |
+|---|---|---|
+| `templates/caller-ci.yml` | `.github/workflows/ci.yml` | skipped unless `--force` |
+| `templates/scorecard.yml` | `.github/workflows/scorecard.yml` | skipped unless `--force` |
+| `templates/dependabot.yml` | `.github/dependabot.yml` | skipped unless `--force` |
+| `templates/pre-commit-config.yaml` | `.pre-commit-config.yaml` | skipped unless `--force` |
+| `templates/skill-scanner-policy.yaml` | `.skill-scanner-policy.yaml` | skipped unless `--force` |
+| `templates/skill_scannerrc.json` | `.skill_scannerrc.json` | skipped unless `--force` |
+| `templates/gitleaks.toml` | `.gitleaks.toml` | skipped unless `--force` |
+| `templates/ruff.toml` | `ruff.toml` | only written when the repo has no ruff config at all (`ruff.toml`, `.ruff.toml`, or `[tool.ruff` in `pyproject.toml`); otherwise `skip ... ruff is already configured in <file>` |
+| `templates/editorconfig` | `.editorconfig` | never overwritten, not even with `--force` |
 
 Per repo and not shareable: the caller, Scorecard (its `publish_results` mode
 rejects workflows that break its restrictions, so it stays a small standalone
 file), and Dependabot. CodeQL comes from GitHub's default setup, so there is no
 CodeQL workflow file.
+
+#### Moving to a new release: `--update-pins`
+
+`--force` replaces whole files, which loses your `with:` blocks and policy
+suppressions. `--update-pins` changes only the pins and nothing else:
+
+- in every `.github/workflows/*.yml` (and `*.yaml`):
+  `alexaiarchitect/plugin-ci/<path>@<40-hex> # <tag>`;
+- in `.pre-commit-config.yaml`: the `rev: <40-hex> # frozen: <tag>` line of the
+  `repo: https://github.com/alexaiarchitect/plugin-ci` entry (other repos'
+  revs are left alone).
+
+It is a dry run with a diff unless `--apply` is given, and it cannot be
+combined with `--force`. Dependabot also bumps the caller's `uses:` refs and
+the pre-commit `rev:`, but it does not refresh the `# frozen:` comment.
+
+### First adoption
+
+Most first-run failures on a real plugin come from formatting and tool setup,
+not from the plugin. In order:
+
+1. **ruff config.** Commit a ruff configuration before the first push: take
+   the `ruff.toml` that `sync.py` stamps (line length 120, `tests/fixtures`
+   excluded, rules `E F W I B UP` with `E501` ignored, Markdown not formatted,
+   `target-version` taken from `requires-python`), or your own. Then run
+   `ruff check --fix .` and `ruff format .` once and review the result. Without
+   a config, ruff 0.17's default rule set reported 158 findings on one adopter
+   and 506 on another. `ruff format` also formats Python code blocks inside
+   Markdown files; the stamped `ruff.toml` leaves `*.md` alone, because skill
+   reference pages are product content with their own length limits.
+2. **`.editorconfig` for shfmt.** shfmt runs without flags in CI and in the
+   pre-commit hook, so it reads `.editorconfig`; with none it expects tabs.
+   The stamped `.editorconfig` asks for two-space indentation
+   (`indent_size = 2`, `switch_case_indent = true`). If your scripts use tabs,
+   delete its `[*.sh]` block before you commit it.
+3. **`git add` before the first pre-commit run.** pre-commit only sees
+   tracked files, so right after `sync.py --apply` a
+   `pre-commit run --all-files` silently skips the stamped files. Stage them
+   first.
+4. **pre-commit needs on your machine:** a `python3.13` on PATH for the
+   skill-scanner hook, and a Python with pytest for `plugin-pytest` (it tries
+   `$PLUGIN_CI_PYTHON`, `.venv/bin/python`, `venv/bin/python`, `python3`,
+   then `python3.13` down to `python3.10`; create `.venv` with pytest if none
+   has it).
+
+### CI and pre-commit check the same files
+
+- The stamped `.pre-commit-config.yaml` has a top-level
+  `exclude: ^tests/fixtures/`. Fixtures are test inputs (invalid JSON,
+  unpinned workflows, odd whitespace, fake keys) that no hook should rewrite
+  or reject. `lint.yml`'s shell job leaves out the same folder through
+  `shell-exclude`, and the stamped `ruff.toml` through `extend-exclude`.
+- With the default `shell-paths`, CI checks every tracked `*.sh` file, as the
+  pre-commit shellcheck and shfmt hooks do. Both run shellcheck with
+  `--external-sources`.
+- zizmor in CI runs `zizmor .`, which audits the root `.github/` and not
+  workflow files elsewhere in the tree. The pre-commit hook gets every
+  matching file, so a workflow fixture outside `tests/fixtures/` would be
+  audited there and not in CI; keep such fixtures under `tests/fixtures/`.
 
 ### pre-commit
 
@@ -221,12 +365,19 @@ shared hooks from this repo (`.pre-commit-hooks.yaml`):
 | Hook id | Does |
 |---|---|
 | `plugin-validate` | `claude plugin validate . --strict` if `claude` is on PATH, else prints a skip notice and passes |
-| `plugin-pytest` | `python3 -m pytest tests -q` (needs pytest in the system Python) |
+| `plugin-pytest` | `-m pytest tests -q` with the first Python that can import pytest: `$PLUGIN_CI_PYTHON`, `.venv/bin/python`, `venv/bin/python`, `python3`, `python3.13`, `python3.12`, `python3.11`, `python3.10`. Prints which one it uses; fails with the fix when none has pytest; passes when there is no `tests/` |
 | `hook-case-tables` | runs `tests/run_hook_cases.sh` with `/bin/bash` (3.2 on macOS) if the file exists |
 
 The skill-scanner hook installs the `cisco-ai-skill-scanner==2.3.2` wheel
 through a `repo: local` hook, because the git-repo form builds from source and
-needs Go 1.27.1+. The wheel needs Python 3.11+.
+needs Go 1.27.1+. The wheel needs Python 3.11+, and the hook pins
+`python3.13`. Its entry point has no `--policy` flag; it reads
+`.skill_scannerrc.json` (stamped), which points it at
+`.skill-scanner-policy.yaml`, so the hook and CI apply the same suppressions.
+
+In CI, `lint.yml` skips `plugin-pytest`, `plugin-validate` and `skill-scanner`
+(input `pre-commit-skip`), because the other workflows run those checks with
+pinned tools.
 
 ### Suppressing findings in test fixtures
 
@@ -234,22 +385,91 @@ Both starter files show path-scoped examples:
 
 - `.skill-scanner-policy.yaml`: `suppressions` entries with `rule_id`,
   `skills` and/or `paths`, a `reason`, and an `expires` date after which the
-  entry stops applying.
+  entry stops applying. Adding `severity:` re-rates a finding instead of
+  hiding it.
 - `.gitleaks.toml`: `[[allowlists]]` blocks with `paths` (and optionally
   `targetRules`) on top of the default rules.
+
+skill-scanner 2.3.2 leaves a suppressed finding out of its summary and of
+`--format json`, and keeps it in SARIF with a `suppressions` entry;
+`skill-scan.yml` drops those before upload.
+
+### Expected scanner noise on real plugins
+
+What skill-scanner 2.3.2 reported on the first three adopters, none of it a
+real problem:
+
+| Rule | Level | Cause | What to do |
+|---|---|---|---|
+| `MANIFEST_MISSING_LICENSE` | INFO | no `license:` in `SKILL.md` frontmatter, although the repo has a `LICENSE` | add `license:` or ignore (not uploaded by default) |
+| `MANIFEST_DESCRIPTION_TOO_LONG` | LOW | description over the Agent Skills spec's 1024 characters; Claude Code accepts it | shorten, or ignore (not uploaded by default) |
+| `UNDECLARED_NETWORK_DESTINATION` | LOW | placeholder hosts such as `*.internal` in generated example config | ignore, or suppress for the file |
+| `YARA_indirect_prompt_injection_generic` | MEDIUM | a table row in a reference page that describes validation rules | suppress for the file with a reason |
+| `SECRET_PASSWORD_VAR` | MEDIUM | code that picks a secret's name (`"ANTHROPIC_API_KEY"`) or a `${{ secrets.X }}` template string | suppress for the file |
+| `BEHAVIOR_BASH_TAINT_FLOW` | MEDIUM | a shell snippet inside a reference page | suppress for the file |
+| `ALLOWED_TOOLS_NETWORK_USAGE`, `TOOL_ABUSE_UNDECLARED_NETWORK` | MEDIUM | a skill that documents network calls | suppress for the skill with a reason, or re-rate |
+| `ALLOWED_TOOLS_BASH_VIOLATION` | HIGH (blocks) | a `Bash(python3 *)` skill whose script uses `subprocess`; the child runs inside the allowed python3 | suppress for the skill (example in the policy template) |
+| `DATA_EXFIL_SOCKET_CONNECT` | CRITICAL (blocks) | `socket.create_connection` used as a local port probe | suppress for the file (example in the policy template) |
+| `BYTECODE_ANALYSIS_UNAVAILABLE`, `BYTECODE_SOURCE_MISMATCH` | HIGH/CRITICAL (blocks, locally only) | `__pycache__/*.pyc` from a local test run, written by a different Python than the scanner's or before the source changed | already suppressed for `**/__pycache__/*.pyc` in the stamped policy |
+| `LAZY_LOAD_DEEP_NESTING` | MEDIUM | appeared in some scans and not others of the same unchanged tree while plugin-ci 0.2.0 was tested | check the reference chain once; it does not block at `high` |
+
+Re-rate a true-but-harmless finding with `severity:` rather than hide it, and
+give every suppression an `expires` date. The bytecode entries have no expiry
+because they only ever match local caches: the scanner has no setting to skip
+files, and `skill-scan.yml` fails when bytecode is committed, so they cannot
+hide anything that ships.
+
+By default, suppressed results and `note`-level results (most `INFO` and
+`LOW` findings) are not uploaded to code scanning; `sarif-min-level: note`
+uploads note-level results as well.
+
+### One-time repository settings plugin-ci assumes
+
+- **Code scanning available**: any public repository, or a private one with
+  GitHub Code Security. Without it the SARIF upload steps fail (the scans
+  still gate); pass `upload-sarif: false` to `skill-scan.yml` and
+  `secret-scan.yml`.
+- **CodeQL default setup** turned on (Settings > Code security); there is no
+  CodeQL workflow file.
+- **Dependabot security updates** turned on, next to the stamped
+  `dependabot.yml` version updates.
+- **Who may open pull requests**: the repository setting
+  `pull_request_creation_policy` set to collaborators only, if you want that.
+- **Pushing workflow files with a personal access token** needs the
+  `workflow` scope (classic token) or "Workflows: write" (fine-grained
+  token); otherwise GitHub refuses the push that adds `.github/workflows/`.
+
+### Scorecard and test fixtures
+
+OpenSSF Scorecard has no path exclusions. A fixture such as an unpinned
+`Dockerfile` under `tests/fixtures/` lowers the Pinned-Dependencies score and
+opens an alert. Either dismiss those alerts in the Security tab with a reason,
+or pin the fixture by digest where that does not change what it tests.
+
+### Notes for test suites
+
+Ubuntu runners have folders under `/tmp` that the runner user cannot read
+(for example `/tmp/snap-private-tmp`), so code that walks up the directory
+tree from a temporary file must tolerate `PermissionError`.
 
 ## This repo
 
 - `.github/workflows/self-test.yml` runs the four reusable workflows through
   local references against `tests/fixture-plugin/` (a tiny valid plugin with
   one skill, one harmless hook and one pytest file) on every push and pull
-  request to `main`.
+  request to `main`. `plugin-test.yml` runs twice, once with
+  `python-versions: auto` and once with an explicit list, and one scan path
+  does not exist on purpose.
+- `tests/` holds plugin-ci's own pytest suite (`python3 -m pytest` at the
+  repo root, the `unit-tests` job in `self-test.yml`). The inline scripts of
+  the workflows are tested by extracting them from the workflow files, so
+  there is one copy of each.
 - `.github/workflows/scorecard.yml` and `.github/dependabot.yml` are this
   repo's own copies of the templates.
 - `.github/zizmor.yml` ignores `adhoc-packages` for the two workflows that
   `npm install` the Claude Code CLI: the version is validated as exact
-  `X.Y.Z`, the package has no dependencies, and its optional platform packages
-  are pinned to the same version.
+  `X.Y.Z` (after resolving `latest`), the package has no dependencies, and its
+  optional platform packages are pinned to the same version.
 
 ## License
 

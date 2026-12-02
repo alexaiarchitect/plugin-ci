@@ -1,6 +1,9 @@
 # CI for this Claude Code plugin, using the shared reusable workflows from
 # alexaiarchitect/plugin-ci, pinned by commit SHA (Dependabot bumps it).
-# Stamped by plugin-ci scripts/sync.py; edit the `with:` blocks freely.
+# Stamped by plugin-ci scripts/sync.py; edit the `with:` blocks freely
+# (`sync.py --update-pins` later moves only the pins and keeps your edits).
+# The commented `with:` lines show the inputs callers most often set, at
+# their defaults; the README lists every input.
 name: ci
 
 on:
@@ -22,11 +25,22 @@ jobs:
     uses: alexaiarchitect/plugin-ci/.github/workflows/plugin-test.yml@__PLUGIN_CI_SHA__ # __PLUGIN_CI_TAG__
     permissions:
       contents: read
+    # with:
+    #   # "auto": requires-python floor from pyproject.toml plus 3.13, or a
+    #   # JSON list such as '["3.10","3.13"]'. macOS runs one version.
+    #   python-versions: "auto"
+    #   # Exact X.Y.Z, or "latest" (resolved with npm at run time). Dependabot
+    #   # does not bump this input; bump it by hand or use "latest".
+    #   claude-code-version: "2.1.334"
 
   lint:
     uses: alexaiarchitect/plugin-ci/.github/workflows/lint.yml@__PLUGIN_CI_SHA__ # __PLUGIN_CI_TAG__
     permissions:
       contents: read
+    # with:
+    #   # Empty: every tracked *.sh file. Or space-separated folders.
+    #   shell-paths: ""
+    #   shell-exclude: "^tests/fixtures/"
 
   skill-scan:
     uses: alexaiarchitect/plugin-ci/.github/workflows/skill-scan.yml@__PLUGIN_CI_SHA__ # __PLUGIN_CI_TAG__
@@ -34,6 +48,7 @@ jobs:
       contents: read
       security-events: write # upload SARIF to code scanning
     with:
+      # scan-paths: "skills hooks"  # a path that does not exist is dropped with a notice
       # Fork PRs get a read-only token, so code-scanning upload would fail.
       upload-sarif: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
 

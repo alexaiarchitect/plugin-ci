@@ -1,5 +1,6 @@
 # Reusable: pytest on Linux and macOS (macOS /bin/bash 3.2 asserted) plus
-# `claude plugin validate --strict` with a pinned Claude Code CLI.
+# `claude plugin validate --strict` with a pinned Claude Code CLI. A first
+# small job resolves the Python matrix from the inputs and requires-python.
 # Needs no secrets. Caller grants: contents: read.
 name: plugin-test
 
@@ -12,15 +13,22 @@ on:
         required: false
         default: "."
       python-versions:
-        description: JSON array of Python versions for the pytest matrix.
+        description: >-
+          "auto" (floor from requires-python in <plugin-path>/pyproject.toml, plus 3.13)
+          or a JSON array of Python versions such as '["3.10","3.13"]'.
         type: string
         required: false
-        default: '["3.9","3.13"]'
+        default: "auto"
+      macos-python:
+        description: The one Python version run on macOS; empty means the first entry of the resolved list.
+        type: string
+        required: false
+        default: ""
       claude-code-version:
-        description: Exact npm version of @anthropic-ai/claude-code used for validation.
+        description: Exact npm version (X.Y.Z) of @anthropic-ai/claude-code used for validation, or "latest".
         type: string
         required: false
-        default: "2.1.332"
+        default: "2.1.334"
       test-command:
         description: Test command, run with bash from plugin-path.
         type: string
@@ -40,8 +48,142 @@ on:
 permissions: {}
 
 jobs:
+  matrix:
+    name: Resolve Python matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      include: ${{ steps.resolve.outputs.include }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Rules (also in the README):
+      # - "auto": the floor comes from requires-python in
+      #   <plugin-path>/pyproject.toml (">=3.10", ">=3.10,<4", "~=3.10" and
+      #   "==3.10.*" are understood; anything else, or no file, means 3.9),
+      #   and the list is [floor, "3.13"], or just [floor] from 3.13 up.
+      #   A JSON array is used as given.
+      # - Ubuntu runs every listed version from 3.10 up: GitHub's Ubuntu image
+      #   no longer offers older ones.
+      # - macOS runs exactly one version (macOS runners are scarce): the
+      #   macos-python input, else the first entry of the list.
+      # Tested by tests/test_python_matrix.py, which runs this exact script.
+      - name: Resolve Python versions
+        id: resolve
+        env:
+          PYTHON_VERSIONS: ${{ inputs.python-versions }}
+          MACOS_PYTHON: ${{ inputs.macos-python }}
+          RUN_MACOS: ${{ inputs.run-macos }}
+          PLUGIN_PATH: ${{ inputs.plugin-path }}
+        shell: python3 -I {0}
+        run: |
+          import json
+          import os
+          import re
+          import sys
+
+          VERSION_RE = re.compile(r"3\.\d+")
+          FALLBACK_FLOOR = "3.9"
+          NEWEST = "3.13"
+          UBUNTU_MIN = (3, 10)
+
+
+          def fail(message):
+              print(f"::error::{message}")
+              sys.exit(1)
+
+
+          def key(version):
+              return tuple(int(part) for part in version.split("."))
+
+
+          def requires_python(pyproject):
+              """Return the [project] requires-python string, or None."""
+              try:
+                  with open(pyproject, encoding="utf-8") as handle:
+                      text = handle.read()
+              except (OSError, UnicodeDecodeError):
+                  return None
+              table = re.search(r"^\[project\][^\n]*\n(.*?)(?=^\[|\Z)", text, re.M | re.S)
+              if not table:
+                  return None
+              match = re.search(r"""^requires-python\s*=\s*["']([^"'\n]*)["']""", table.group(1), re.M)
+              return match.group(1) if match else None
+
+
+          def floor_of(spec):
+              """Lowest 3.x allowed by a specifier such as '>=3.10,<4', or None."""
+              for clause in spec.split(","):
+                  match = re.fullmatch(r"(?:>=|~=|==)\s*3\.(\d+)(?:\.\d+)*(?:\.\*)?", clause.strip())
+                  if match:
+                      return f"3.{int(match.group(1))}"
+              return None
+
+
+          raw = os.environ.get("PYTHON_VERSIONS", "").strip()
+          if raw in ("", "auto"):
+              pyproject = os.path.join(os.environ.get("PLUGIN_PATH") or ".", "pyproject.toml")
+              spec = requires_python(pyproject)
+              floor = floor_of(spec) if spec is not None else None
+              if floor is None:
+                  if spec is None:
+                      why = f"{pyproject} has no [project] requires-python"
+                  else:
+                      why = f"cannot read a floor from requires-python {spec!r}"
+                  print(f"::notice::python-versions is auto and {why}; using {FALLBACK_FLOOR} as the floor.")
+                  floor = FALLBACK_FLOOR
+              else:
+                  print(f"requires-python {spec!r} in {pyproject}: floor {floor}")
+              versions = [floor] if key(floor) >= key(NEWEST) else [floor, NEWEST]
+          else:
+              try:
+                  parsed = json.loads(raw)
+              except ValueError:
+                  parsed = None
+              if not isinstance(parsed, list) or not parsed:
+                  fail(f"python-versions must be \"auto\" or a non-empty JSON array such as [\"3.10\",\"3.13\"], got {raw!r}")
+              versions = []
+              for item in parsed:
+                  if not isinstance(item, str) or not VERSION_RE.fullmatch(item):
+                      fail(f"python-versions entry {item!r} is not a quoted version such as \"3.12\"")
+                  if item not in versions:
+                      versions.append(item)
+
+          macos_python = os.environ.get("MACOS_PYTHON", "").strip()
+          if macos_python and not VERSION_RE.fullmatch(macos_python):
+              fail(f"macos-python must be a version such as 3.12 (or empty), got {macos_python!r}")
+
+          include = [{"os": "ubuntu-latest", "python": v} for v in versions if key(v) >= UBUNTU_MIN]
+          too_old = [v for v in versions if key(v) < UBUNTU_MIN]
+          if too_old:
+              print(f"Ubuntu skips {', '.join(too_old)}: GitHub's Ubuntu image no longer offers Python below 3.10.")
+          if not include:
+              print("::notice::No pytest job on Ubuntu: every listed Python version is below 3.10.")
+          if os.environ.get("RUN_MACOS", "true") == "true":
+              include.append({"os": "macos-latest", "python": macos_python or versions[0]})
+          if not include:
+              fail("No pytest job left to run: list a Python version from 3.10 up, or set run-macos: true.")
+
+          print(f"python-versions: {', '.join(versions)}")
+          print("Resolved pytest matrix:")
+          for entry in include:
+              print(f"  {entry['os']:<14} Python {entry['python']}")
+          line = "include=" + json.dumps(include, separators=(",", ":"))
+          output = os.environ.get("GITHUB_OUTPUT")
+          if output:
+              with open(output, "a", encoding="utf-8") as handle:
+                  handle.write(line + "\n")
+          else:
+              print(line)
+
   pytest:
     name: pytest (${{ matrix.os }}, py${{ matrix.python }})
+    needs: matrix
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     permissions:
@@ -49,17 +191,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(inputs.run-macos && '["ubuntu-latest","macos-latest"]' || '["ubuntu-latest"]') }}
-        python: ${{ fromJSON(inputs.python-versions) }}
-        # GitHub's Ubuntu image no longer offers Python 3.9; macOS (whose system
-        # python3 is 3.9) still covers it.
-        exclude:
-          - os: ubuntu-latest
-            python: "3.9"
-          # macOS runners are scarce and jobs are sometimes never picked up, so
-          # macOS runs only the version it exists for (system python3 is 3.9).
-          - os: macos-latest
-            python: "3.13"
+        include: ${{ fromJSON(needs.matrix.outputs.include) }}
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -121,15 +253,22 @@ jobs:
           package-manager-cache: false
 
       - name: Install Claude Code CLI (pinned)
+        id: cli
         env:
           CLAUDE_CODE_VERSION: ${{ inputs.claude-code-version }}
           DISABLE_AUTOUPDATER: "1"
         run: |
           set -euo pipefail
+          if [ "$CLAUDE_CODE_VERSION" = "latest" ]; then
+            # Resolved once, then installed and asserted as an exact version.
+            CLAUDE_CODE_VERSION="$(npm view @anthropic-ai/claude-code version)"
+            echo "claude-code-version latest resolves to ${CLAUDE_CODE_VERSION}"
+          fi
           if ! printf '%s' "$CLAUDE_CODE_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
-            echo "::error::claude-code-version must be an exact X.Y.Z version"
+            echo "::error::claude-code-version must be an exact X.Y.Z version or latest"
             exit 1
           fi
+          echo "version=${CLAUDE_CODE_VERSION}" >>"$GITHUB_OUTPUT"
           prefix="$RUNNER_TEMP/claude-cli"
           npm install --global --prefix "$prefix" --no-audit --no-fund \
             "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"
@@ -138,7 +277,7 @@ jobs:
       - name: Validate plugin
         env:
           PLUGIN_PATH: ${{ inputs.plugin-path }}
-          CLAUDE_CODE_VERSION: ${{ inputs.claude-code-version }}
+          CLAUDE_CODE_VERSION: ${{ steps.cli.outputs.version }}
           DISABLE_AUTOUPDATER: "1"
           DISABLE_TELEMETRY: "1"
           CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
@@ -151,7 +290,7 @@ jobs:
           installed="$(claude --version)"
           echo "claude --version: $installed"
           case "$installed" in
-            "$CLAUDE_CODE_VERSION"*) ;;
+            "$CLAUDE_CODE_VERSION" | "$CLAUDE_CODE_VERSION "*) ;;
             *)
               echo "::error::Expected Claude Code $CLAUDE_CODE_VERSION"
               exit 1

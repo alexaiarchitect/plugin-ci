@@ -15,4 +15,7 @@ ignore = [
 "tests/**" = ["S101"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests/fixture-plugin/tests"]
+# plugin-ci's own tests. tests/fixture-plugin/ is a plugin under test with its
+# own suite, which self-test.yml runs through plugin-test.yml.
+testpaths = ["tests"]
+norecursedirs = [".*", "venv", "node_modules", "fixture-plugin"]

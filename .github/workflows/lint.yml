@@ -7,20 +7,47 @@ on:
   workflow_call:
     inputs:
       shell-paths:
-        description: Space-separated paths searched for *.sh files.
+        description: >-
+          Space-separated paths searched for *.sh files. Empty (the default)
+          means every *.sh file tracked by git.
         type: string
         required: false
-        default: "hooks tests"
+        default: ""
+      shell-exclude:
+        description: >-
+          Extended regex (grep -E) matched against each *.sh path; matching
+          files are not checked. Empty means exclude nothing.
+        type: string
+        required: false
+        default: "^tests/fixtures/"
       python-paths:
         description: Space-separated paths passed to ruff.
         type: string
         required: false
         default: "."
+      run-ruff:
+        description: Run the ruff job (ruff check, and ruff format --check unless ruff-format-check is false).
+        type: boolean
+        required: false
+        default: true
+      ruff-format-check:
+        description: Run `ruff format --check` in the ruff job.
+        type: boolean
+        required: false
+        default: true
       run-pre-commit:
         description: Run `pre-commit run --all-files` if .pre-commit-config.yaml exists.
         type: boolean
         required: false
         default: true
+      pre-commit-skip:
+        description: >-
+          Comma-separated hook ids passed to pre-commit as SKIP. The default
+          skips the hooks that plugin-test.yml and skill-scan.yml already run.
+          Empty means skip nothing.
+        type: string
+        required: false
+        default: "plugin-pytest,plugin-validate,skill-scanner"
 
 permissions: {}
 
@@ -59,35 +86,72 @@ jobs:
           chmod +x "$dir/shfmt"
           echo "$dir" >>"$GITHUB_PATH"
 
+      # Tested by tests/test_lint_shell_scope.py, which runs this exact script.
       - name: Lint shell scripts
+        id: shell-lint
         env:
           SHELL_PATHS: ${{ inputs.shell-paths }}
+          SHELL_EXCLUDE: ${{ inputs.shell-exclude }}
         run: |
           set -euo pipefail
-          read -r -a candidates <<<"$SHELL_PATHS"
-          existing=()
-          for p in "${candidates[@]}"; do
-            if [ -e "$p" ]; then existing+=("$p"); fi
-          done
-          if [ "${#existing[@]}" -eq 0 ]; then
-            echo "::notice::None of the shell-paths exist (${SHELL_PATHS}); skipping."
-            exit 0
+          if [ -n "$SHELL_EXCLUDE" ]; then
+            rc=0
+            grep -Eq -- "$SHELL_EXCLUDE" </dev/null || rc=$?
+            if [ "$rc" -eq 2 ]; then
+              echo "::error::shell-exclude is not a valid extended regex: ${SHELL_EXCLUDE}"
+              exit 1
+            fi
           fi
-          mapfile -t files < <(find "${existing[@]}" -type f -name '*.sh' | sort)
+          # Written for bash 3.2 too, so the test suite can run it on macOS.
+          if [ -z "${SHELL_PATHS//[[:space:]]/}" ]; then
+            scope="tracked *.sh files"
+            list_candidates() { git ls-files -z -- '*.sh'; }
+          else
+            read -r -a wanted <<<"$SHELL_PATHS"
+            existing=()
+            for p in "${wanted[@]}"; do
+              if [ -e "$p" ]; then existing+=("$p"); fi
+            done
+            if [ "${#existing[@]}" -eq 0 ]; then
+              echo "::notice::None of the shell-paths exist (${SHELL_PATHS}); skipping."
+              exit 0
+            fi
+            scope="*.sh files under ${existing[*]}"
+            list_candidates() { find "${existing[@]}" -type f -name '*.sh' -print0; }
+          fi
+          files=()
+          excluded=0
+          while IFS= read -r -d '' f; do
+            f="${f#./}"
+            if [ ! -f "$f" ] || [ -L "$f" ]; then continue; fi
+            if [ -n "$SHELL_EXCLUDE" ] && printf '%s\n' "$f" | grep -Eq -- "$SHELL_EXCLUDE"; then
+              excluded=$((excluded + 1))
+              continue
+            fi
+            files+=("$f")
+          done < <(list_candidates | LC_ALL=C sort -z)
+          if [ "$excluded" -gt 0 ]; then
+            echo "Left out ${excluded} file(s) matching shell-exclude ${SHELL_EXCLUDE}"
+          fi
           if [ "${#files[@]}" -eq 0 ]; then
-            echo "::notice::No *.sh files under ${existing[*]}; skipping."
+            echo "::notice::No ${scope} to check; skipping."
             exit 0
           fi
-          printf 'Checking %s\n' "${files[@]}"
+          echo "Checking ${#files[@]} ${scope}:"
+          printf '  %s\n' "${files[@]}"
           shellcheck --version | sed -n '2p'
           shfmt --version
           status=0
-          shellcheck "${files[@]}" || status=1
+          # --external-sources lets shellcheck follow a `source` of a file
+          # that is not in the list (for example a helper under the excluded
+          # tests/fixtures/); it never reports findings inside that file.
+          shellcheck --external-sources "${files[@]}" || status=1
           shfmt -d "${files[@]}" || status=1
           exit "$status"
 
   python:
     name: ruff
+    if: inputs.run-ruff
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -106,16 +170,23 @@ jobs:
       - name: Install ruff
         run: python3 -m pip install --disable-pip-version-check --no-input "ruff==${RUFF_VERSION}"
 
-      - name: ruff check and ruff format --check
+      - name: ruff check
         env:
           PYTHON_PATHS: ${{ inputs.python-paths }}
         run: |
           set -euo pipefail
           read -r -a paths <<<"$PYTHON_PATHS"
-          status=0
-          ruff check --output-format=github -- "${paths[@]}" || status=1
-          ruff format --check --diff -- "${paths[@]}" || status=1
-          exit "$status"
+          ruff check --output-format=github -- "${paths[@]}"
+
+      - name: ruff format --check
+        # Runs even when ruff check failed, so one push shows both results.
+        if: ${{ !cancelled() && inputs.ruff-format-check }}
+        env:
+          PYTHON_PATHS: ${{ inputs.python-paths }}
+        run: |
+          set -euo pipefail
+          read -r -a paths <<<"$PYTHON_PATHS"
+          ruff format --check --diff -- "${paths[@]}"
 
   actions:
     name: actionlint + zizmor
@@ -151,6 +222,9 @@ jobs:
         # The ignore covers the top-level `cache-mode` key (GitHub, Sept 2026)
         # that actionlint <= 1.7.12 does not know yet; the OpenSSF Scorecard
         # example workflow uses it.
+        # TODO: drop the ignore (here, in templates/pre-commit-config.yaml and
+        # in .pre-commit-config.yaml) once an actionlint release accepts
+        # `cache-mode`; 1.7.12 is the newest release as of 2026-12-02.
         run: actionlint -color -ignore 'unexpected key "cache-mode"'
 
       - name: Install zizmor
@@ -188,11 +262,18 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Install pre-commit (and pytest for the shared plugin-pytest hook)
+      - name: Install pre-commit (and pytest unless plugin-pytest is skipped)
         if: steps.detect.outputs.present == 'true'
+        env:
+          SKIP: ${{ inputs.pre-commit-skip }}
         run: |
-          python3 -m pip install --disable-pip-version-check --no-input \
-            "pre-commit==${PRE_COMMIT_VERSION}" "pytest==9.2.0"
+          set -euo pipefail
+          packages=("pre-commit==${PRE_COMMIT_VERSION}")
+          case ",${SKIP//[[:space:]]/}," in
+            *,plugin-pytest,*) ;;
+            *) packages+=("pytest==9.2.0") ;;
+          esac
+          python3 -m pip install --disable-pip-version-check --no-input "${packages[@]}"
 
       - name: Cache pre-commit environments
         if: steps.detect.outputs.present == 'true'
@@ -203,4 +284,9 @@ jobs:
 
       - name: pre-commit run --all-files
         if: steps.detect.outputs.present == 'true'
-        run: pre-commit run --all-files --show-diff-on-failure --color=always
+        env:
+          # pre-commit reads SKIP itself; skipped hooks get no environment.
+          SKIP: ${{ inputs.pre-commit-skip }}
+        run: |
+          if [ -n "$SKIP" ]; then echo "SKIP=${SKIP}"; fi
+          pre-commit run --all-files --show-diff-on-failure --color=always
