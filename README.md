@@ -48,6 +48,10 @@ fails; the macOS job itself still shows as failed, so a branch-protection
 rule that requires that job's check by name still blocks. Use it
 while you fix a macOS-only failure (bash 3.2, BSD tools, case-insensitive
 paths), not as a permanent setting: macOS is where `/bin/bash` 3.2 is tested.
+It does not help when GitHub cancels the macOS job because no runner picked
+it up ("The job was not acquired by Runner of type hosted"): a cancelled job
+still turns the run red. Re-run the failed jobs, or set `run-macos: false`
+for that run.
 
 **`claude-code-version`.** `latest` is resolved at run time with
 `npm view @anthropic-ai/claude-code version`; the log prints the version it
