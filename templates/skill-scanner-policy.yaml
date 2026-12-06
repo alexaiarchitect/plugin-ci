@@ -8,19 +8,20 @@
 # Rules for this file:
 # - Prefer `suppressions` (scoped to skills and/or paths) over
 #   `disabled_rules` (which switch a rule off everywhere).
-# - Every suppression gets a `reason` and, except for the bytecode entries
-#   below, an `expires` date (YYYY-MM-DD); after that date it stops applying
-#   and the scanner logs a warning.
+# - Every suppression gets a `reason` and, except for the two bytecode
+#   entries below, an `expires` date (YYYY-MM-DD); after that date it stops
+#   applying and the scanner logs a warning.
 # - `paths` globs are relative to the skill directory; `*` does not cross
 #   `/`, use `**` for that (`**` also matches no folder at all). When both
 #   `skills` and `paths` are given, both must match.
 # - Adding `severity:` to an entry re-rates the finding (up or down) and
 #   keeps it, instead of hiding it. Prefer that for findings that are true
 #   but not dangerous.
-# - What happens to a suppressed finding (skill-scanner 2.3.2): it is left out
-#   of the summary and of `--format json` (also with --verbose), and it is
-#   kept in SARIF with a `suppressions` entry. plugin-ci's skill-scan.yml
-#   drops such results before uploading SARIF to code scanning.
+# - What happens to a suppressed finding (skill-scanner 2.3.3): it is left out
+#   of the summary and of the `findings` list in `--format json` (JSON lists
+#   it separately under `suppressed_findings`), and it is kept in SARIF with
+#   a `suppressions` entry. plugin-ci's skill-scan.yml drops such results
+#   before uploading SARIF to code scanning.
 
 suppressions:
   # Local test runs leave __pycache__/*.pyc next to skill scripts. When they
@@ -37,6 +38,14 @@ suppressions:
   - rule_id: BYTECODE_SOURCE_MISMATCH
     paths: ["**/__pycache__/*.pyc"]
     reason: "Stale bytecode caches from local test runs; gitignored, absent from a clean checkout"
+  # The same caches also give one LOW PYCACHE_FILES_DETECTED per folder (the
+  # finding's path is the __pycache__ folder itself, not a file in it). LOW
+  # does not block at the default `high`, so this entry has an expiry like
+  # the ones you add; renew it if the local noise comes back.
+  - rule_id: PYCACHE_FILES_DETECTED
+    paths: ["**/__pycache__"]
+    reason: "Bytecode cache folders from local test runs; gitignored, absent from a clean checkout"
+    expires: 2027-06-30
 
   # Examples (uncomment and adapt):
   #

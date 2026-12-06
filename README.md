@@ -36,10 +36,18 @@ listed under "Caller permissions".
 | `claude-code-version` | string | `"2.1.334"` | Exact `@anthropic-ai/claude-code` version (`X.Y.Z`), or `latest` |
 | `test-command` | string | `"python3 -m pytest tests -q"` | Test command, run with bash in `plugin-path` |
 | `run-macos` | boolean | `true` | Also run on macos-latest (bash 3.2 at `/bin/bash`) |
+| `macos-continue-on-error` | boolean | `false` | Let the macOS pytest job fail without failing the workflow; Ubuntu jobs still gate |
 | `validate` | boolean | `true` | Run `claude plugin validate --strict` |
 
 pytest is `8.4.2` on Python 3.9 (the last release that supports it) and
 `9.2.0` on 3.10+. Node for the CLI install is pinned to `24.22.3`.
+
+**`macos-continue-on-error`.** Sets `continue-on-error` on the macOS entry
+of the pytest matrix only. The workflow run then passes when only macOS
+fails; the macOS job itself still shows as failed, so a branch-protection
+rule that requires that job's check by name still blocks. Use it
+while you fix a macOS-only failure (bash 3.2, BSD tools, case-insensitive
+paths), not as a permanent setting: macOS is where `/bin/bash` 3.2 is tested.
 
 **`claude-code-version`.** `latest` is resolved at run time with
 `npm view @anthropic-ai/claude-code version`; the log prints the version it
@@ -92,10 +100,21 @@ system `python3`; `/bin/bash` is still the system bash 3.2.
 | `run-pre-commit` | boolean | `true` | Run pre-commit if `.pre-commit-config.yaml` exists (cache: `~/.cache/pre-commit`) |
 | `pre-commit-skip` | string | `"plugin-pytest,plugin-validate,skill-scanner"` | Hook ids passed to pre-commit as `SKIP`, because `plugin-test.yml` and `skill-scan.yml` already run those checks. Empty skips nothing. pytest is installed for the job only when `plugin-pytest` is not skipped |
 
-Tool versions: shfmt 3.14.1 and actionlint 1.7.12 (release binaries, SHA-256
-verified), ruff 0.17.6, zizmor 1.33.1, pre-commit 4.7.0 (pip, exact versions),
-shellcheck as preinstalled on ubuntu-latest, run with `--external-sources` so
-a script may `source` a file that is not checked itself.
+Tool versions: shellcheck 0.12.0, shfmt 3.15.0 and actionlint 1.7.12 (release
+binaries, SHA-256 verified), ruff 0.17.6, zizmor 1.33.1, pre-commit 4.7.0 (pip,
+exact versions). shellcheck is installed instead of taken from the runner
+image, so its rule set only changes with a plugin-ci release; it runs with
+`--external-sources` so a script may `source` a file that is not checked
+itself, and actionlint uses the same binary for `run:` scripts.
+
+**shellcheck in CI and in pre-commit differ.** The pre-commit hook comes from
+shellcheck-py, which has no 0.12 release yet, so the template keeps
+`v0.11.0.1` (shellcheck 0.11.0). CI's 0.12.0 knows rules that 0.11 does not,
+for example SC2337 (`cmd | grep -q` under `pipefail` is racy; use
+`grep -q ... <<<"$value"` or `[[ $value =~ $re ]]`), so CI can report a
+finding that your local hook passed. A local `actionlint` also uses whatever
+`shellcheck` is on your PATH. Install shellcheck 0.12.0 locally to see the same
+findings, and move the hook to a `v0.12.0.x` rev once shellcheck-py tags one.
 
 ruff uses your repository's ruff configuration. Without one, ruff 0.17 applies
 its own default rule set, which is much wider than older ruff defaults; see
@@ -118,7 +137,7 @@ newest release on 2026-12-02) does not know it yet. If you run plain
 | `upload-sarif` | boolean | `true` | Upload SARIF to code scanning |
 | `sarif-min-level` | string | `"warning"` | Lowest SARIF level uploaded: `note` (everything), `warning` or `error` |
 
-How each path is scanned by skill-scanner 2.3.2 (`--use-behavioral --lenient`,
+How each path is scanned by skill-scanner 2.3.3 (`--use-behavioral --lenient`,
 never `--use-llm`, `--use-virustotal`, `--use-aidefense` or `--use-osv`):
 
 - a folder whose skills all sit at `<path>/<skill>/SKILL.md`:
@@ -155,7 +174,7 @@ runs as one job, `SkillSpector (non-blocking)`, that scans each path holding a
 (`skillspector-sarif`), because its SARIF holds several runs per file and code
 scanning rejects that.
 
-SkillSpector 2.13.7 is installed only from the NVIDIA GitHub release wheel,
+SkillSpector 2.13.8 is installed only from the NVIDIA GitHub release wheel,
 checked against a hard-coded SHA-256, never by name from PyPI: the PyPI name has
 an OSV malicious-package advisory (MAL-2026-6561). Its dependencies still
 resolve from PyPI.
@@ -205,7 +224,7 @@ To enable live evals later, in the plugin repo:
 
    ```yaml
    live-eval:
-     uses: alexaiarchitect/plugin-ci/.github/workflows/plugin-eval-live.yml@<sha> # v0.2.0
+     uses: alexaiarchitect/plugin-ci/.github/workflows/plugin-eval-live.yml@<sha> # v0.3.0
      permissions:
        contents: read
      secrets:
@@ -218,7 +237,7 @@ The cost ceiling is enforced by the CLI (`--max-cost-usd`, exit 2 when hit).
 
 The thin caller (`templates/caller-ci.yml`) pins plugin-ci by full commit SHA
 with the tag as a comment; Dependabot (`github-actions` ecosystem) bumps it.
-Releases are tagged `vMAJOR.MINOR.PATCH`; this README describes `v0.2.0`.
+Releases are tagged `vMAJOR.MINOR.PATCH`; this README describes `v0.3.0`.
 
 ```yaml
 name: ci
@@ -235,22 +254,22 @@ concurrency:
   cancel-in-progress: true
 jobs:
   plugin-test:
-    uses: alexaiarchitect/plugin-ci/.github/workflows/plugin-test.yml@<40-char sha> # v0.2.0
+    uses: alexaiarchitect/plugin-ci/.github/workflows/plugin-test.yml@<40-char sha> # v0.3.0
     permissions:
       contents: read
   lint:
-    uses: alexaiarchitect/plugin-ci/.github/workflows/lint.yml@<40-char sha> # v0.2.0
+    uses: alexaiarchitect/plugin-ci/.github/workflows/lint.yml@<40-char sha> # v0.3.0
     permissions:
       contents: read
   skill-scan:
-    uses: alexaiarchitect/plugin-ci/.github/workflows/skill-scan.yml@<40-char sha> # v0.2.0
+    uses: alexaiarchitect/plugin-ci/.github/workflows/skill-scan.yml@<40-char sha> # v0.3.0
     permissions:
       contents: read
       security-events: write
     with:
       upload-sarif: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
   secret-scan:
-    uses: alexaiarchitect/plugin-ci/.github/workflows/secret-scan.yml@<40-char sha> # v0.2.0
+    uses: alexaiarchitect/plugin-ci/.github/workflows/secret-scan.yml@<40-char sha> # v0.3.0
     permissions:
       contents: read
       security-events: write
@@ -267,10 +286,10 @@ Dry run is the default: without `--apply`, `sync.py` only prints what it would
 write, as diffs, and writes nothing.
 
 ```sh
-python3 scripts/sync.py ../my-plugin --sha <plugin-ci commit sha> --tag v0.2.0           # dry run: prints diffs
-python3 scripts/sync.py ../my-plugin --sha <plugin-ci commit sha> --tag v0.2.0 --apply   # writes missing files
-python3 scripts/sync.py ../my-plugin --sha <sha> --tag v0.2.0 --apply --force            # also overwrites existing files
-python3 scripts/sync.py ../my-plugin --sha <sha> --tag v0.2.0 --update-pins --apply      # moves only the plugin-ci pins
+python3 scripts/sync.py ../my-plugin --sha <plugin-ci commit sha> --tag v0.3.0           # dry run: prints diffs
+python3 scripts/sync.py ../my-plugin --sha <plugin-ci commit sha> --tag v0.3.0 --apply   # writes missing files
+python3 scripts/sync.py ../my-plugin --sha <sha> --tag v0.3.0 --apply --force            # also overwrites existing files
+python3 scripts/sync.py ../my-plugin --sha <sha> --tag v0.3.0 --update-pins --apply      # moves only the plugin-ci pins
 ```
 
 Without `--sha`/`--tag` it uses this checkout's `HEAD` and its exact tag. A
@@ -305,11 +324,44 @@ suppressions. `--update-pins` changes only the pins and nothing else:
   `alexaiarchitect/plugin-ci/<path>@<40-hex> # <tag>`;
 - in `.pre-commit-config.yaml`: the `rev: <40-hex> # frozen: <tag>` line of the
   `repo: https://github.com/alexaiarchitect/plugin-ci` entry (other repos'
-  revs are left alone).
+  revs are left alone), and the release in the header comment
+  `# alexaiarchitect/plugin-ci templates/pre-commit-config.yaml (<tag>).`
+  (looked for in the first five lines only). The output counts pins and
+  header lines separately.
 
 It is a dry run with a diff unless `--apply` is given, and it cannot be
-combined with `--force`. Dependabot also bumps the caller's `uses:` refs and
-the pre-commit `rev:`, but it does not refresh the `# frozen:` comment.
+combined with `--force`. After the pins it prints two kinds of advice and
+still exits 0:
+
+- **`New in this release, not applied:`** the stamped files the repo does
+  not have (for example `.skill_scannerrc.json`, `.editorconfig`, or
+  `ruff.toml` when there is no ruff config at all), with the `sync.py`
+  command that creates them. Run it without `--apply` first to see the
+  diffs; without `--force` it never touches existing files. A file you
+  deleted on purpose is listed too; ignore it.
+- **A ruff warning** when the repo's ruff config (`[tool.ruff]` in
+  `pyproject.toml`, or its own `ruff.toml`) has no `exclude`,
+  `extend-exclude` or `format.exclude` pattern for `*.md`: `ruff format`
+  then rewrites Python code blocks in skill pages.
+
+#### What Dependabot does not do
+
+The stamped `dependabot.yml` bumps the plugin-ci `uses:` refs in the caller,
+every pre-commit `rev:` and the SHA-pinned actions. It does not:
+
+- refresh the `# frozen: <tag>` comment next to a SHA `rev:` (the SHA moves,
+  the comment keeps naming the old tag), nor the template release in the
+  pre-commit header comment. `sync.py --update-pins` fixes both;
+- bump the `claude-code-version` input of `plugin-test.yml` or
+  `plugin-eval-live.yml`, because a workflow input is not a dependency it
+  knows. Bump it by hand, or pass `latest`;
+- add the files or policy entries a new plugin-ci release brings; see the
+  `New in this release` list above and the release's CHANGELOG entry.
+
+The `repo: local` skill-scanner hook has no `rev:` at all, so after a
+plugin-ci bump check that its `cisco-ai-skill-scanner==X.Y.Z` (and the hook
+`name`) match the version in plugin-ci's `skill-scan.yml`, so the hook and CI
+scan with the same scanner.
 
 ### First adoption
 
@@ -335,10 +387,11 @@ not from the plugin. In order:
    `pre-commit run --all-files` silently skips the stamped files. Stage them
    first.
 4. **pre-commit needs on your machine:** a `python3.13` on PATH for the
-   skill-scanner hook, and a Python with pytest for `plugin-pytest` (it tries
-   `$PLUGIN_CI_PYTHON`, `.venv/bin/python`, `venv/bin/python`, `python3`,
-   then `python3.13` down to `python3.10`; create `.venv` with pytest if none
-   has it).
+   skill-scanner hook (or a changed `language_version`, see "No python3.13
+   for the skill-scanner hook"), and a Python with pytest for `plugin-pytest`
+   (it tries `$PLUGIN_CI_PYTHON`, the path in `.plugin-ci-python`,
+   `.venv/bin/python`, `venv/bin/python`, `python3`, then `python3.13` down
+   to `python3.10`; see "Which Python runs plugin-pytest").
 
 ### CI and pre-commit check the same files
 
@@ -347,9 +400,21 @@ not from the plugin. In order:
   unpinned workflows, odd whitespace, fake keys) that no hook should rewrite
   or reject. `lint.yml`'s shell job leaves out the same folder through
   `shell-exclude`, and the stamped `ruff.toml` through `extend-exclude`.
+- **The trade-off of that top-level `exclude`.** It applies to every hook,
+  ruff included. If `tests/fixtures/` holds real Python (helpers, conftest
+  files, fake servers the tests import) and your ruff config does not exclude
+  that folder (your own `[tool.ruff]`, not the stamped `ruff.toml`), CI's
+  `ruff check .` and `ruff format --check .` lint those files while the local
+  ruff hooks never see them: commits pass locally and CI fails. Pick one:
+  add `tests/fixtures` to ruff's `extend-exclude` (CI then skips them too),
+  or move the exclude from the top level onto the hooks that must not touch
+  fixtures (`end-of-file-fixer`, `trailing-whitespace`, `check-yaml`,
+  `check-json`, `shellcheck`, `shfmt`, `actionlint`, `zizmor`, `gitleaks`) so
+  the ruff hooks check fixtures as CI does.
 - With the default `shell-paths`, CI checks every tracked `*.sh` file, as the
   pre-commit shellcheck and shfmt hooks do. Both run shellcheck with
-  `--external-sources`.
+  `--external-sources`, but not the same version (0.12.0 in CI, 0.11.0 in
+  the hook; see "shellcheck in CI and in pre-commit differ").
 - zizmor in CI runs `zizmor .`, which audits the root `.github/` and not
   workflow files elsewhere in the tree. The pre-commit hook gets every
   matching file, so a workflow fixture outside `tests/fixtures/` would be
@@ -365,15 +430,76 @@ shared hooks from this repo (`.pre-commit-hooks.yaml`):
 | Hook id | Does |
 |---|---|
 | `plugin-validate` | `claude plugin validate . --strict` if `claude` is on PATH, else prints a skip notice and passes |
-| `plugin-pytest` | `-m pytest tests -q` with the first Python that can import pytest: `$PLUGIN_CI_PYTHON`, `.venv/bin/python`, `venv/bin/python`, `python3`, `python3.13`, `python3.12`, `python3.11`, `python3.10`. Prints which one it uses; fails with the fix when none has pytest; passes when there is no `tests/` |
+| `plugin-pytest` | `-m pytest tests` plus the hook's `args:` with the first Python that can import pytest (see below). Prints which one it uses; fails with the fix when none has pytest; passes when there is no `tests/` |
 | `hook-case-tables` | runs `tests/run_hook_cases.sh` with `/bin/bash` (3.2 on macOS) if the file exists |
 
-The skill-scanner hook installs the `cisco-ai-skill-scanner==2.3.2` wheel
+#### Which Python runs plugin-pytest
+
+The hook runs `<python> -m pytest tests`, followed by whatever you put in the
+hook's `args:` (since 0.3.0 it no longer adds `-q`; add `args: ["-q"]` to
+get it back). It uses the first of these that can import pytest:
+
+1. `$PLUGIN_CI_PYTHON`, a path or a command name. If it cannot run or has no
+   pytest, the hook says so and tries the others.
+2. `.plugin-ci-python` at the repo root: exactly one line, the path of a
+   Python (absolute, `~/...`, or relative to the repo root). A second line,
+   an empty file or a path that is not an executable file fails the hook
+   with a message, because a broken explicit choice should not silently fall
+   back. It is per machine, so keep it out of git (`.gitignore` or
+   `.git/info/exclude`).
+3. `.venv/bin/python`, then `venv/bin/python`.
+4. `python3`, then `python3.13` down to `python3.10` on PATH.
+
+**A venv inside the checkout and tests that walk the tree.** A `.venv/` in
+the repo holds thousands of files, among them `*.py` files and scripts from
+installed packages. Tests that walk the repo (for example "every `*.sh` is
+executable", "no file contains a key-like string", or "every Python file
+compiles on 3.9") find them and fail or slow down locally, while CI, which
+has no `.venv`, passes. Either make such tests skip `.venv`/`venv` and
+gitignored paths, or keep the venv outside the checkout and point the hook
+at it:
+
+```sh
+python3 -m venv ~/.venvs/my-plugin && ~/.venvs/my-plugin/bin/python -m pip install pytest
+echo ~/.venvs/my-plugin/bin/python > .plugin-ci-python   # or: export PLUGIN_CI_PYTHON=...
+```
+
+#### The skill-scanner hook
+
+The skill-scanner hook installs the `cisco-ai-skill-scanner==2.3.3` wheel
 through a `repo: local` hook, because the git-repo form builds from source and
-needs Go 1.27.1+. The wheel needs Python 3.11+, and the hook pins
+needs Go 1.27.1+. The wheel needs Python 3.11-3.14, and the hook pins
 `python3.13`. Its entry point has no `--policy` flag; it reads
 `.skill_scannerrc.json` (stamped), which points it at
 `.skill-scanner-policy.yaml`, so the hook and CI apply the same suppressions.
+
+**No python3.13 for the skill-scanner hook.** pre-commit builds the hook's
+virtualenv before any hook code runs, so a missing interpreter cannot be
+caught by a wrapper. The whole `pre-commit run` (every hook, not just this
+one) stops with:
+
+```text
+An unexpected error has occurred: CalledProcessError: command: (..., '-mvirtualenv', ..., '-p', 'python3.13')
+return code: 1
+stdout:
+    RuntimeError: failed to find interpreter for Builtin discover of python_spec='python3.13'
+```
+
+Change the hook's `language_version` in your `.pre-commit-config.yaml` to a
+Python 3.11-3.14 you have, by name or by path:
+
+```yaml
+      - id: skill-scanner
+        language_version: python3.12                  # or
+        language_version: /opt/homebrew/bin/python3.12
+```
+
+(one `language_version:` line, not both). A newer default `python3` such as
+3.15 does not work: the scanner ships no wheel for it. To commit once without
+the hook, `SKIP=skill-scanner git commit ...` also works, because pre-commit
+does not build environments for skipped hooks. CI is not affected: its
+pre-commit job skips this hook by default and `skill-scan.yml` runs the
+scanner on its own Python 3.13.
 
 In CI, `lint.yml` skips `plugin-pytest`, `plugin-validate` and `skill-scanner`
 (input `pre-commit-skip`), because the other workflows run those checks with
@@ -390,14 +516,16 @@ Both starter files show path-scoped examples:
 - `.gitleaks.toml`: `[[allowlists]]` blocks with `paths` (and optionally
   `targetRules`) on top of the default rules.
 
-skill-scanner 2.3.2 leaves a suppressed finding out of its summary and of
-`--format json`, and keeps it in SARIF with a `suppressions` entry;
+skill-scanner 2.3.3 leaves a suppressed finding out of its summary and of
+the `findings` list in `--format json` (JSON lists it under
+`suppressed_findings`), and keeps it in SARIF with a `suppressions` entry;
 `skill-scan.yml` drops those before upload.
 
 ### Expected scanner noise on real plugins
 
-What skill-scanner 2.3.2 reported on the first three adopters, none of it a
-real problem:
+What skill-scanner 2.3.2 reported on the first adopters (2.3.3 reported the
+same static findings on the trees re-checked for plugin-ci 0.3.0), plus the
+notices plugin-ci prints itself; none of it a real problem:
 
 | Rule | Level | Cause | What to do |
 |---|---|---|---|
@@ -410,14 +538,19 @@ real problem:
 | `ALLOWED_TOOLS_NETWORK_USAGE`, `TOOL_ABUSE_UNDECLARED_NETWORK` | MEDIUM | a skill that documents network calls | suppress for the skill with a reason, or re-rate |
 | `ALLOWED_TOOLS_BASH_VIOLATION` | HIGH (blocks) | a `Bash(python3 *)` skill whose script uses `subprocess`; the child runs inside the allowed python3 | suppress for the skill (example in the policy template) |
 | `DATA_EXFIL_SOCKET_CONNECT` | CRITICAL (blocks) | `socket.create_connection` used as a local port probe | suppress for the file (example in the policy template) |
-| `BYTECODE_ANALYSIS_UNAVAILABLE`, `BYTECODE_SOURCE_MISMATCH` | HIGH/CRITICAL (blocks, locally only) | `__pycache__/*.pyc` from a local test run, written by a different Python than the scanner's or before the source changed | already suppressed for `**/__pycache__/*.pyc` in the stamped policy |
-| `LAZY_LOAD_DEEP_NESTING` | MEDIUM | appeared in some scans and not others of the same unchanged tree while plugin-ci 0.2.0 was tested | check the reference chain once; it does not block at `high` |
+| `BYTECODE_ANALYSIS_UNAVAILABLE` | HIGH (blocks, locally only) | `__pycache__/*.pyc` from a local test run by a different Python version than the scanner's (the pre-commit hook's `language_version`, 3.13 by default): the scanner cannot read that bytecode format | suppressed for `**/__pycache__/*.pyc` in the stamped policy; copy the entry into a policy stamped before 0.2.0 |
+| `BYTECODE_SOURCE_MISMATCH` | CRITICAL (blocks, locally only) | the same caches written by the scanner's own Python version, but before the source was last edited. Which of the two bytecode rules you see depends on which Python ran your tests last, so changing either Python swaps one for the other | same: suppressed for `**/__pycache__/*.pyc` in the stamped policy |
+| `PYCACHE_FILES_DETECTED` | LOW (locally only) | one per `__pycache__/` folder left by a local test run | suppressed for `**/__pycache__` in the 0.3.0 policy template (with an expiry); copy the entry into an older policy |
+| `LAZY_LOAD_DEEP_NESTING` | MEDIUM, flaky | appears in some scans and not others of the same unchanged tree (seen with 2.3.2) | check the reference chain once; it does not block at `high`, but it would make a `fail-on-severity: medium` gate flaky |
+| `::notice::Scan path hooks does not exist; not scanning it.` | notice (plugin-ci) | the default `scan-paths: "skills hooks"` in a plugin without `hooks/` | nothing; or pass `scan-paths: "skills"` to silence it |
 
 Re-rate a true-but-harmless finding with `severity:` rather than hide it, and
-give every suppression an `expires` date. The bytecode entries have no expiry
-because they only ever match local caches: the scanner has no setting to skip
-files, and `skill-scan.yml` fails when bytecode is committed, so they cannot
-hide anything that ships.
+give every suppression an `expires` date. The two bytecode entries have no
+expiry because they only ever match local caches and would block commits
+again the day they expired: the scanner has no setting to skip files, and
+`skill-scan.yml` fails when bytecode is committed, so they cannot hide
+anything that ships. The `PYCACHE_FILES_DETECTED` entry is LOW and never
+blocks at `high`, so it has an expiry like the entries you add.
 
 By default, suppressed results and `note`-level results (most `INFO` and
 `LOW` findings) are not uploaded to code scanning; `sarif-min-level: note`
@@ -451,6 +584,9 @@ or pin the fixture by digest where that does not change what it tests.
 Ubuntu runners have folders under `/tmp` that the runner user cannot read
 (for example `/tmp/snap-private-tmp`), so code that walks up the directory
 tree from a temporary file must tolerate `PermissionError`.
+
+Tests that walk the repository find a local `.venv/` that CI never has; see
+"A venv inside the checkout and tests that walk the tree".
 
 ## This repo
 

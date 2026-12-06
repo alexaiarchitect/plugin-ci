@@ -92,13 +92,19 @@ jobs:
             exit 1
           }
           [ "$HAS_KEY" = "true" ] || fail "ANTHROPIC_API_KEY secret was not passed to this workflow"
+          # [[ =~ ]] matches the whole value (grep would accept any one line
+          # of a multi-line value) and needs no pipe (shellcheck SC2337).
+          exact_version='^[0-9]+\.[0-9]+\.[0-9]+$'
+          model_name='^[A-Za-z0-9._:-]+$'
+          number='^[0-9]+(\.[0-9]+)?$'
+          positive='^[1-9][0-9]*$'
           if [ "$CLAUDE_CODE_VERSION" != "latest" ]; then
-            printf '%s' "$CLAUDE_CODE_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || fail "claude-code-version must be X.Y.Z or latest"
+            [[ $CLAUDE_CODE_VERSION =~ $exact_version ]] || fail "claude-code-version must be X.Y.Z or latest"
           fi
-          printf '%s' "$MODEL" | grep -Eq '^[A-Za-z0-9._:-]+$' || fail "model has unexpected characters"
-          printf '%s' "$JUDGE_MODEL" | grep -Eq '^[A-Za-z0-9._:-]+$' || fail "judge-model has unexpected characters"
-          printf '%s' "$MAX_COST_USD" | grep -Eq '^[0-9]+(\.[0-9]+)?$' || fail "max-cost-usd must be a number"
-          printf '%s' "$RUNS" | grep -Eq '^[1-9][0-9]*$' || fail "runs must be a positive integer"
+          [[ $MODEL =~ $model_name ]] || fail "model has unexpected characters"
+          [[ $JUDGE_MODEL =~ $model_name ]] || fail "judge-model has unexpected characters"
+          [[ $MAX_COST_USD =~ $number ]] || fail "max-cost-usd must be a number"
+          [[ $RUNS =~ $positive ]] || fail "runs must be a positive integer"
 
       - name: Install Claude Code CLI (pinned)
         id: cli
@@ -112,7 +118,8 @@ jobs:
             CLAUDE_CODE_VERSION="$(npm view @anthropic-ai/claude-code version)"
             echo "claude-code-version latest resolves to ${CLAUDE_CODE_VERSION}"
           fi
-          if ! printf '%s' "$CLAUDE_CODE_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+          exact_version='^[0-9]+\.[0-9]+\.[0-9]+$'
+          if ! [[ $CLAUDE_CODE_VERSION =~ $exact_version ]]; then
             echo "::error::npm returned an unexpected version: ${CLAUDE_CODE_VERSION}"
             exit 1
           fi

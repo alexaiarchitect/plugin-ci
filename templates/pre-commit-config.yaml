@@ -12,11 +12,20 @@
 #
 # What the hooks need on the machine:
 # - skill-scanner needs a `python3.13` on PATH (see language_version below).
-# - plugin-pytest runs `-m pytest tests -q` with the first Python that can
-#   import pytest: $PLUGIN_CI_PYTHON, .venv/bin/python, venv/bin/python,
-#   python3, then python3.13 down to python3.10. The easiest fix when none has
-#   pytest: `python3 -m venv .venv && .venv/bin/python -m pip install pytest`.
+#   Without one, pre-commit stops before any hook runs, with
+#   "failed to find interpreter for Builtin discover of python_spec='python3.13'".
+#   Point language_version at a Python 3.11-3.14 you have instead.
+# - plugin-pytest runs `-m pytest tests` (plus the hook's `args:`) with the
+#   first Python that can import pytest: $PLUGIN_CI_PYTHON, the path in a
+#   one-line `.plugin-ci-python` file at the repo root, .venv/bin/python,
+#   venv/bin/python, python3, then python3.13 down to python3.10. The easiest
+#   fix when none has pytest:
+#   `python3 -m venv .venv && .venv/bin/python -m pip install pytest`
+#   (or a venv outside the checkout, named in .plugin-ci-python, when your
+#   tests walk the repo tree).
 # - Hooks with language: golang (actionlint, gitleaks) let pre-commit download Go.
+# - shellcheck here is shellcheck-py v0.11.0.1 (shellcheck 0.11.0); lint.yml's
+#   shell job runs shellcheck 0.12.0, which has rules 0.11 lacks (SC2337).
 #
 # In CI, plugin-ci's lint.yml runs this file with SKIP set to
 # plugin-pytest,plugin-validate,skill-scanner (its pre-commit-skip input),
@@ -40,6 +49,8 @@ repos:
         # Test fixtures hold fake keys on purpose.
         exclude: ^tests/(fixtures|fixture-plugin|hook_cases)/
 
+  # shellcheck 0.11.0; CI's lint.yml runs 0.12.0 (no shellcheck-py release
+  # for 0.12 yet), so CI can report a few findings this hook does not.
   - repo: https://github.com/shellcheck-py/shellcheck-py
     rev: v0.11.0.1
     hooks:
@@ -49,7 +60,7 @@ repos:
         args: ["--external-sources"]
 
   - repo: https://github.com/scop/pre-commit-shfmt
-    rev: v3.14.1-1
+    rev: v3.15.0-1
     hooks:
       - id: shfmt
 
@@ -58,8 +69,12 @@ repos:
     hooks:
       - id: ruff-check
       # ruff-format also formats Python code blocks inside Markdown files.
-      # The ruff.toml stamped by sync.py excludes *.md from formatting (skill
-      # reference pages are product content); see its [format] section.
+      # Both hooks use the repo's own ruff config. The ruff.toml that sync.py
+      # stamps (only into a repo with no ruff config) leaves *.md alone through
+      # its [format] exclude. With your own ruff.toml or [tool.ruff], add
+      # exclude = ["*.md"] under [format] / [tool.ruff.format] if skill pages
+      # should keep their code blocks as written; `sync.py --update-pins`
+      # warns when pyproject.toml has [tool.ruff] without such an exclude.
       - id: ruff-format
 
   - repo: https://github.com/rhysd/actionlint
@@ -83,9 +98,9 @@ repos:
     hooks:
       - id: gitleaks
 
-  # Cisco skill-scanner 2.3.2. Installed from its PyPI wheel through a local
+  # Cisco skill-scanner 2.3.3. Installed from its PyPI wheel through a local
   # hook: the git-repo form (repo: https://github.com/cisco-ai-defense/skill-scanner,
-  # rev: 2.3.2, id: skill-scanner) builds from source and fails without
+  # rev: 2.3.3, id: skill-scanner) builds from source and fails without
   # Go 1.27.1+ ("Go 1.27.1+ is required to build the CEL helper"). Wheels
   # exist for Python 3.11-3.14 on macOS, Linux and Windows. Offline
   # analyzers only. The entry point has no --policy flag; it reads
@@ -95,13 +110,19 @@ repos:
   - repo: local
     hooks:
       - id: skill-scanner
-        name: Scan Agent Skills (cisco-ai-skill-scanner 2.3.2)
+        name: Scan Agent Skills (cisco-ai-skill-scanner 2.3.3)
         entry: skill-scanner-pre-commit
         language: python
         # The scanner supports Python 3.11-3.14 only; pin one so a newer default
-        # python3 on the machine does not break the install.
+        # python3 on the machine does not break the install. No python3.13 on
+        # PATH? pre-commit then fails before any hook runs ("failed to find
+        # interpreter ... python_spec='python3.13'"), so change this line to a
+        # 3.11-3.14 you have, by name or path, for example
+        #   language_version: python3.12
+        #   language_version: /opt/homebrew/bin/python3.12
+        # or skip the hook for one commit: SKIP=skill-scanner git commit ...
         language_version: python3.13
-        additional_dependencies: ["cisco-ai-skill-scanner==2.3.2"]
+        additional_dependencies: ["cisco-ai-skill-scanner==2.3.3"]
         args: ["--skills-path", "skills", "--scan-all", "--severity", "high", "--lenient"]
         pass_filenames: false
         require_serial: true

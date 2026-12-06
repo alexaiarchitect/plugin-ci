@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import re
 import stat
@@ -242,9 +243,15 @@ def test_update_pins_rewrites_only_plugin_ci_pin_lines(target):
 
     pc_changes = changed_lines(before[".pre-commit-config.yaml"], after[".pre-commit-config.yaml"])
     assert pc_changes == [
+        (
+            "# alexaiarchitect/plugin-ci templates/pre-commit-config.yaml (v0.1.0).",
+            "# alexaiarchitect/plugin-ci templates/pre-commit-config.yaml (v0.2.0).",
+        ),
         (f"    rev: {SHA_A} # frozen: v0.1.0", f"    rev: {SHA_B} # frozen: v0.2.0"),
     ]
     assert "rev: " + "c" * 40 + " # frozen: v9.9.9" in after[".pre-commit-config.yaml"]
+    assert "update  .pre-commit-config.yaml: 1 pin(s), 1 header line" in result.stdout
+    assert "summary: 2 file(s) to change, 5 pin(s) found, 1 header line(s) found" in result.stdout
 
 
 def test_update_pins_dry_run_writes_nothing(target):
@@ -281,5 +288,143 @@ def test_update_pins_diff_is_printed(target):
         for line in result.stdout.splitlines()
         if line.startswith(("-", "+")) and not line.startswith(("---", "+++"))
     ]
-    assert len(diff_lines) == 10  # 4 workflow pins + 1 rev, old and new
-    assert all(SHA_A in line or SHA_B in line for line in diff_lines)
+    assert len(diff_lines) == 12  # 4 workflow pins + 1 rev + 1 header, old and new
+    header = [line for line in diff_lines if "templates/pre-commit-config.yaml (" in line]
+    assert header == [
+        "-# alexaiarchitect/plugin-ci templates/pre-commit-config.yaml (v0.1.0).",
+        "+# alexaiarchitect/plugin-ci templates/pre-commit-config.yaml (v0.2.0).",
+    ]
+    others = [line for line in diff_lines if line not in header]
+    assert all(SHA_A in line or SHA_B in line for line in others)
+
+
+# --- --update-pins: header comment ---------------------------------------------
+
+HEADER = "# alexaiarchitect/plugin-ci templates/pre-commit-config.yaml ({tag})."
+
+
+def test_update_pins_header_only_first_five_lines(target):
+    stamp(target, SHA_A, "v0.1.0", "--apply")
+    precommit = target / ".pre-commit-config.yaml"
+    # A quote of the header further down is not a header and stays as it is.
+    quoted = "\n" + HEADER.format(tag="v0.0.9") + "\n"
+    precommit.write_text(precommit.read_text(encoding="utf-8") + quoted, encoding="utf-8")
+    sync(target, "--sha", SHA_B, "--tag", "v0.3.0", "--update-pins", "--apply")
+    lines = precommit.read_text(encoding="utf-8").splitlines()
+    assert lines[1] == HEADER.format(tag="v0.3.0")
+    assert lines[-1] == HEADER.format(tag="v0.0.9")
+
+
+def test_update_pins_header_without_pins_still_updates(target):
+    """Pins already moved (say by Dependabot), header left behind."""
+    stamp(target, SHA_A, "v0.1.0", "--apply")
+    precommit = target / ".pre-commit-config.yaml"
+    text = precommit.read_text(encoding="utf-8")
+    precommit.write_text(
+        text.replace(f"{SHA_A} # frozen: v0.1.0", f"{SHA_B} # frozen: v0.2.0"), encoding="utf-8"
+    )
+    result = sync(target, "--sha", SHA_B, "--tag", "v0.2.0", "--update-pins", "--apply")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "update  .pre-commit-config.yaml: 1 pin(s), 1 header line" in result.stdout
+    assert precommit.read_text(encoding="utf-8").splitlines()[1] == HEADER.format(tag="v0.2.0")
+    # Run again: nothing left to change.
+    again = sync(target, "--sha", SHA_B, "--tag", "v0.2.0", "--update-pins", "--apply")
+    assert (
+        "same    .pre-commit-config.yaml: 1 pin(s), 1 header line already at v0.2.0" in again.stdout
+    )
+    assert "summary: 0 file(s) to change" in again.stdout
+
+
+# --- --update-pins: stamped files the repo lacks ---------------------------------
+
+
+def test_update_pins_lists_missing_stamped_files(target):
+    stamp(target, SHA_A, "v0.1.0", "--apply")
+    for rel in (".skill_scannerrc.json", "ruff.toml", ".editorconfig"):
+        (target / rel).unlink()
+    result = sync(target, "--sha", SHA_B, "--tag", "v0.3.0", "--update-pins", "--apply")
+    assert result.returncode == 0
+    out = result.stdout
+    assert "New in this release, not applied" in out
+    listed = out.split("New in this release, not applied", 1)[1].splitlines()[1:4]
+    assert [line.strip() for line in listed] == [
+        ".skill_scannerrc.json",
+        "ruff.toml",
+        ".editorconfig",
+    ]
+    assert f"--sha {SHA_B} --tag v0.3.0 --apply" in out
+    # --update-pins itself never creates them.
+    assert not (target / ".skill_scannerrc.json").exists()
+
+
+def test_update_pins_does_not_list_ruff_toml_when_ruff_is_configured(target):
+    stamp(target, SHA_A, "v0.1.0", "--apply")
+    (target / "ruff.toml").unlink()
+    (target / "pyproject.toml").write_text(
+        '[tool.ruff]\nextend-exclude = ["*.md"]\n', encoding="utf-8"
+    )
+    result = sync(target, "--sha", SHA_B, "--tag", "v0.3.0", "--update-pins")
+    assert "New in this release" not in result.stdout
+
+
+def test_update_pins_lists_nothing_when_complete(target):
+    stamp(target, SHA_A, "v0.1.0", "--apply")
+    result = sync(target, "--sha", SHA_B, "--tag", "v0.3.0", "--update-pins")
+    assert "New in this release" not in result.stdout
+    assert "warning:" not in result.stdout
+
+
+# --- --update-pins: ruff and Markdown ---------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("pyproject", "warns"),
+    [
+        ("[tool.ruff]\nline-length = 100\n", True),
+        ('[tool.ruff]\nextend-exclude = ["tests/fixtures"]\n', True),
+        ('[tool.ruff]\nextend-exclude = ["tests/fixtures", "*.md"]\n', False),
+        ('[tool.ruff]\nexclude = [\n  ".venv",\n  "**/*.md",\n]\n', False),
+        ('[tool.ruff]\nline-length = 100\n\n[tool.ruff.format]\nexclude = ["*.md"]\n', False),
+        ('[tool.ruff.lint]\nselect = ["E"]\n', True),
+        ('[project]\nname = "x"\n', False),  # no ruff config: nothing to say
+    ],
+)
+def test_update_pins_warns_when_ruff_formats_markdown(target, pyproject, warns):
+    stamp(target, SHA_A, "v0.1.0", "--apply")
+    (target / "ruff.toml").unlink()
+    (target / "pyproject.toml").write_text(pyproject, encoding="utf-8")
+    result = sync(target, "--sha", SHA_B, "--tag", "v0.3.0", "--update-pins")
+    assert result.returncode == 0  # a warning, never a failure
+    assert (
+        "warning: ruff is configured by [tool.ruff] in pyproject.toml" in result.stdout
+    ) is warns
+    if warns:
+        assert 'add exclude = ["*.md"] under [tool.ruff.format]' in result.stdout
+
+
+def test_stamped_ruff_toml_needs_no_warning(target):
+    stamp(target, SHA_A, "v0.1.0", "--apply")
+    result = sync(target, "--sha", SHA_B, "--tag", "v0.3.0", "--update-pins")
+    assert "warning:" not in result.stdout
+
+
+def _load_sync():
+    spec = importlib.util.spec_from_file_location("plugin_ci_sync", SYNC)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("[tool.ruff]\nextend-exclude = [\"a\", '*.md']\n", ["a", "*.md"]),
+        ('[tool.ruff]\nexclude = [\n  "a",  # comment\n  "b",\n]\n', ["a", "b"]),
+        ('[tool.ruff.format]\nexclude = ["*.md"]\n', ["*.md"]),
+        ('[tool.ruff.lint]\nexclude = ["x"]\n[other]\nexclude = ["y"]\n', []),
+    ],
+)
+def test_toml_fallback_parser_for_python_before_3_11(text, expected):
+    sync_module = _load_sync()
+    wanted = {"tool.ruff": ("exclude", "extend-exclude"), "tool.ruff.format": ("exclude",)}
+    assert sync_module._toml_patterns_fallback(text, wanted) == expected

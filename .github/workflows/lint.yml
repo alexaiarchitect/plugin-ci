@@ -52,9 +52,16 @@ on:
 permissions: {}
 
 env:
-  SHFMT_VERSION: "3.14.1"
-  # sha256 of shfmt_v3.14.1_linux_amd64 (GitHub release asset digest).
-  SHFMT_SHA256: "76e77641faa025814b77f153b29796b8e6fa2fca03e0c76a691608b86c7ea7bf"
+  SHFMT_VERSION: "3.15.0"
+  # sha256 of shfmt_v3.15.0_linux_amd64 (GitHub release asset digest; the
+  # release has no checksum file).
+  SHFMT_SHA256: "f2492d84c0608cccadabf7b1f94f0b669352f17c5d19ecac5f1418b6835f5e41"
+  # shellcheck is installed rather than taken from the runner image, so the
+  # version (and its rule set) only changes with a plugin-ci release.
+  SHELLCHECK_VERSION: "0.12.0"
+  # sha256 of shellcheck-v0.12.0.linux.x86_64.tar.xz (GitHub release asset
+  # digest; the release has no checksum file).
+  SHELLCHECK_SHA256: "28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754"
   ACTIONLINT_VERSION: "1.7.12"
   # sha256 of actionlint_1.7.12_linux_amd64.tar.gz (actionlint_1.7.12_checksums.txt).
   ACTIONLINT_SHA256: "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
@@ -84,6 +91,21 @@ jobs:
             "https://github.com/mvdan/sh/releases/download/v${SHFMT_VERSION}/shfmt_v${SHFMT_VERSION}_linux_amd64"
           echo "${SHFMT_SHA256}  $dir/shfmt" | sha256sum --check --strict -
           chmod +x "$dir/shfmt"
+          echo "$dir" >>"$GITHUB_PATH"
+
+      - name: Install shellcheck (checksum verified)
+        id: shellcheck-install
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/shellcheck"
+          mkdir -p "$dir"
+          tarball="shellcheck-v${SHELLCHECK_VERSION}.linux.x86_64.tar.xz"
+          curl -fsSL --proto '=https' --tlsv1.2 -o "$dir/$tarball" \
+            "https://github.com/koalaman/shellcheck/releases/download/v${SHELLCHECK_VERSION}/${tarball}"
+          echo "${SHELLCHECK_SHA256}  $dir/$tarball" | sha256sum --check --strict -
+          tar -xJf "$dir/$tarball" -C "$dir" --strip-components=1 "shellcheck-v${SHELLCHECK_VERSION}/shellcheck"
+          "$dir/shellcheck" --version
+          # Ahead of the runner's preinstalled shellcheck on PATH.
           echo "$dir" >>"$GITHUB_PATH"
 
       # Tested by tests/test_lint_shell_scope.py, which runs this exact script.
@@ -124,7 +146,7 @@ jobs:
           while IFS= read -r -d '' f; do
             f="${f#./}"
             if [ ! -f "$f" ] || [ -L "$f" ]; then continue; fi
-            if [ -n "$SHELL_EXCLUDE" ] && printf '%s\n' "$f" | grep -Eq -- "$SHELL_EXCLUDE"; then
+            if [ -n "$SHELL_EXCLUDE" ] && grep -Eq -- "$SHELL_EXCLUDE" <<<"$f"; then
               excluded=$((excluded + 1))
               continue
             fi
@@ -217,8 +239,25 @@ jobs:
           tar -xzf "$dir/$tarball" -C "$dir" actionlint
           echo "$dir" >>"$GITHUB_PATH"
 
+      # Same script as the shell job's step, so actionlint checks run: blocks
+      # with the pinned shellcheck, not the runner image's.
+      - name: Install shellcheck (checksum verified)
+        id: shellcheck-install-actionlint
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/shellcheck"
+          mkdir -p "$dir"
+          tarball="shellcheck-v${SHELLCHECK_VERSION}.linux.x86_64.tar.xz"
+          curl -fsSL --proto '=https' --tlsv1.2 -o "$dir/$tarball" \
+            "https://github.com/koalaman/shellcheck/releases/download/v${SHELLCHECK_VERSION}/${tarball}"
+          echo "${SHELLCHECK_SHA256}  $dir/$tarball" | sha256sum --check --strict -
+          tar -xJf "$dir/$tarball" -C "$dir" --strip-components=1 "shellcheck-v${SHELLCHECK_VERSION}/shellcheck"
+          "$dir/shellcheck" --version
+          # Ahead of the runner's preinstalled shellcheck on PATH.
+          echo "$dir" >>"$GITHUB_PATH"
+
       - name: actionlint
-        # shellcheck (preinstalled on ubuntu) is picked up for run: scripts.
+        # actionlint runs the shellcheck installed above on run: scripts.
         # The ignore covers the top-level `cache-mode` key (GitHub, Sept 2026)
         # that actionlint <= 1.7.12 does not know yet; the OpenSSF Scorecard
         # example workflow uses it.

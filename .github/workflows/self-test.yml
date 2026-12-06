@@ -56,6 +56,8 @@ jobs:
       plugin-path: tests/fixture-plugin
       python-versions: '["3.10","3.13"]'
       validate: false
+      # Exercises the input; the run above still gates macOS.
+      macos-continue-on-error: true
 
   # Default shell-paths: every tracked *.sh file outside tests/fixtures/.
   lint:

@@ -75,7 +75,7 @@ def sarif_doc() -> dict:
             "ruleId": "R_ERROR_DEFAULT",
             "level": "error",
             "message": {"text": "suppressed error"},
-            # What skill-scanner 2.3.2 writes for a policy-suppressed finding.
+            # What skill-scanner 2.3.2 and 2.3.3 write for a policy-suppressed finding.
             "suppressions": [{"kind": "external", "justification": "reason"}],
         },
         {"ruleId": "R_ERROR_DEFAULT", "level": "warning", "message": {"text": "warning"}},

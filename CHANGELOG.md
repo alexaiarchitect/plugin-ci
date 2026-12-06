@@ -5,6 +5,77 @@ All notable changes to this project are documented here. The format follows
 [Semantic Versioning](https://semver.org/). Callers pin a release by its full
 commit SHA, with the tag as a comment.
 
+## [0.3.0] - 2026-12-06
+
+Tool updates and follow-ups from the adopters of 0.2.0.
+
+### Added
+
+- `plugin-test.yml`: input `macos-continue-on-error` (boolean, default
+  `false`), set as `continue-on-error` on the macOS pytest job only.
+- `lint.yml`: installs shellcheck 0.12.0 from the release tarball (SHA-256
+  verified) in the shell job and in the actionlint job, instead of using the
+  runner image's shellcheck, so the version is pinned.
+- `sync.py --update-pins`: also rewrites the release in the
+  `.pre-commit-config.yaml` header comment (first five lines only; counted
+  separately in the output); lists the stamped files the repo does not have
+  under `New in this release, not applied:` with the command that creates
+  them; warns (exit code stays 0) when the repo's ruff config has no `*.md`
+  exclude, because `ruff format` rewrites code blocks in Markdown.
+- Shared hook `plugin-pytest`: reads the interpreter from a one-line
+  `.plugin-ci-python` file at the repo root, after `$PLUGIN_CI_PYTHON` and
+  before `.venv/bin/python`. A file with more than one line, an empty file,
+  or a path that is not an executable file fails the hook with a message.
+- Policy template: `PYCACHE_FILES_DETECTED` suppressed for `**/__pycache__`
+  (with an expiry).
+- README: the `tests/fixtures/` exclude trade-off for ruff, a venv outside the
+  checkout for tests that walk the tree, the missing-`python3.13` failure of
+  the skill-scanner hook and how to override `language_version`, what
+  Dependabot does not update, the CI/pre-commit shellcheck version
+  difference, and more rows in the scanner-noise table.
+- Tests for the above, and a reminder test that fails when an actionlint pin
+  moves past 1.7.12 while the `cache-mode` ignore is still in place.
+
+### Changed
+
+- Cisco skill-scanner 2.3.2 → 2.3.3 (`skill-scan.yml` and the pre-commit
+  template). NVIDIA SkillSpector 2.13.7 → 2.13.8 (wheel SHA-256
+  `ad3e91a2…5da1332`). shfmt 3.14.1 → 3.15.0 (`lint.yml`) and
+  `scop/pre-commit-shfmt` `v3.14.1-1` → `v3.15.0-1` (both pre-commit configs).
+  shellcheck-py stays at `v0.11.0.1` until it publishes a 0.12 release.
+- Shared hook `plugin-pytest` no longer forces `-q`: it runs
+  `-m pytest tests` followed by the hook's `args:`, and says when
+  `$PLUGIN_CI_PYTHON` is not executable or not on PATH.
+- The template's ruff comment no longer assumes the stamped `ruff.toml`.
+
+### Fixed
+
+- shellcheck 0.12 (SC2337) findings in workflow `run:` scripts: input
+  checks in `plugin-test.yml` and `plugin-eval-live.yml` use `[[ =~ ]]`
+  instead of `printf | grep -q` under `pipefail`, which also rejects a value
+  with a valid first line followed by more lines; `lint.yml`'s
+  `shell-exclude` match uses a here-string.
+- README and policy template said suppressed findings are left out of
+  `--format json`; they are left out of `findings` and listed under
+  `suppressed_findings`.
+
+### Upgrading from 0.2.0
+
+- Move the pins: `scripts/sync.py <repo> --update-pins --apply` (now also
+  fixes the pre-commit header comment), then follow its
+  `New in this release, not applied` list and ruff warning, if any.
+- In `.pre-commit-config.yaml`, bump by hand what Dependabot does not:
+  `cisco-ai-skill-scanner==2.3.3` (and the hook `name`) in the local
+  skill-scanner hook. Dependabot moves the shfmt `rev:`.
+- Copy the `PYCACHE_FILES_DETECTED` entry from
+  `templates/skill-scanner-policy.yaml` into an existing policy if the local
+  hook reports `__pycache__` folders (and the two bytecode entries, if the
+  policy predates 0.2.0).
+- `plugin-pytest` output gets longer without `-q`; add `args: ["-q"]` to the
+  hook to keep the old output.
+- CI's shellcheck is now 0.12.0. It can report findings the runner's older
+  shellcheck did not, most likely SC2337 (`cmd | grep -q` under `pipefail`).
+
 ## [0.2.0] - 2026-12-02
 
 Fixes from the first three adopters of 0.1.0 (mcp-server-skills,

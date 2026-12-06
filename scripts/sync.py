@@ -14,8 +14,11 @@ configuration at all.
 
 --update-pins moves an already-stamped repo to another plugin-ci release: it
 rewrites only the plugin-ci pins (`alexaiarchitect/plugin-ci/...@<sha> # <tag>`
-in .github/workflows/*.yml and the plugin-ci `rev:` line in
-.pre-commit-config.yaml) and leaves every other line alone.
+in .github/workflows/*.yml, the plugin-ci `rev:` line in
+.pre-commit-config.yaml and the release named in that file's header comment)
+and leaves every other line alone. It then lists the stamped files the repo
+does not have, and warns when the repo's ruff config lets `ruff format`
+rewrite Markdown.
 
 Standard library only; Python 3.9+.
 """
@@ -26,10 +29,16 @@ import argparse
 import difflib
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+try:
+    import tomllib  # Python 3.11+
+except ImportError:  # Python 3.9 and 3.10: a small fallback parser is used
+    tomllib = None
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TEMPLATES = REPO_ROOT / "templates"
@@ -72,6 +81,13 @@ PRECOMMIT_REV_RE = re.compile(
     r"^(?P<head>\s*rev:\s*)['\"]?(?P<sha>[0-9a-f]{40})['\"]?"
     r"(?:[ \t]+#[ \t]*frozen:[ \t]*\S+)?[ \t]*$"
 )
+# The stamped header names the template release it came from:
+# `# alexaiarchitect/plugin-ci templates/pre-commit-config.yaml (v0.2.0).`
+PRECOMMIT_HEADER_RE = re.compile(
+    r"^(?P<head>#[ \t]*alexaiarchitect/plugin-ci templates/pre-commit-config\.yaml[ \t]*\()"
+    r"(?P<tag>[^()\s]+)(?P<tail>\).*)$"
+)
+HEADER_LINES = 5  # the header comment is searched for in this many lines only
 
 
 def _git(*args: str) -> str | None:
@@ -99,7 +115,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         epilog=(
             "Files: "
             + ", ".join(dest for _, dest, _ in MAPPING)
-            + ". Example: scripts/sync.py ../secret-guard --sha <40-hex> --tag v0.2.0"
+            + ". Example: scripts/sync.py ../secret-guard --sha <40-hex> --tag v0.3.0"
         ),
     )
     parser.add_argument("target", type=Path, help="path to the plugin repository root")
@@ -129,8 +145,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--update-pins",
         action="store_true",
         help=(
-            "only rewrite the plugin-ci pins in .github/workflows/*.yml and the "
-            "plugin-ci rev in .pre-commit-config.yaml; every other line stays"
+            "only rewrite the plugin-ci pins in .github/workflows/*.yml, and the "
+            "plugin-ci rev and header release in .pre-commit-config.yaml; every "
+            "other line stays"
         ),
     )
     parser.set_defaults(apply=False)
@@ -153,7 +170,7 @@ def resolve_pin(sha: str | None, tag: str | None) -> tuple[str, str]:
         )
     if not tag or not TAG_RE.match(tag):
         raise SystemExit(
-            "error: need a plugin-ci tag such as v0.2.0 (pass --tag, or check out a tagged commit)"
+            "error: need a plugin-ci tag such as v0.3.0 (pass --tag, or check out a tagged commit)"
         )
     return sha, tag
 
@@ -303,7 +320,118 @@ def rewrite_precommit_rev(text: str, sha: str, tag: str) -> tuple[str, int]:
     return "".join(lines), count
 
 
-def update_pins(target: Path, sha: str, tag: str, apply: bool) -> int:
+def rewrite_precommit_header(text: str, tag: str) -> tuple[str, int]:
+    """Rewrite the template tag in the stamped header comment; return (text, count).
+
+    Only the first HEADER_LINES lines are searched, so a comment further down
+    that quotes the same words is never touched.
+    """
+    lines = text.splitlines(keepends=True)
+    for index, line in enumerate(lines[:HEADER_LINES]):
+        body = line.rstrip("\r\n")
+        match = PRECOMMIT_HEADER_RE.match(body)
+        if match:
+            ending = line[len(body) :]
+            lines[index] = f"{match.group('head')}{tag}{match.group('tail')}{ending}"
+            return "".join(lines), 1
+    return text, 0
+
+
+def missing_stamped_files(target: Path) -> list[str]:
+    """Stamped destinations the target does not have (ruff.toml only when ruff is unconfigured)."""
+    missing = []
+    for _, rel, rule in MAPPING:
+        path = target / rel
+        if path.exists() or path.is_symlink():
+            continue
+        if rule == IF_NO_RUFF_CONFIG and ruff_config_file(target):
+            continue
+        missing.append(rel)
+    return missing
+
+
+def _toml_patterns_fallback(text: str, wanted: dict[str, tuple[str, ...]]) -> list[str]:
+    """Collect string values of `wanted[table]` keys without tomllib (Python < 3.11).
+
+    Good enough for exclude lists: tracks `[table]` headers, then gathers a
+    `key = [...]` value until its brackets balance.
+    """
+    patterns: list[str] = []
+    table = ""
+    collecting = False
+    value = ""
+    for line in text.splitlines():
+        stripped = line.split("#", 1)[0].strip()  # exclude globs never hold "#"
+        if collecting:
+            value += " " + stripped
+        else:
+            header = re.match(r"^\[\s*([A-Za-z0-9_.\-\s]+?)\s*\]$", stripped)
+            if header:
+                table = re.sub(r"\s+", "", header.group(1))
+                continue
+            key = re.match(r"^([A-Za-z0-9_\-]+)\s*=\s*(.*)$", stripped)
+            if not key or key.group(1) not in wanted.get(table, ()):
+                continue
+            value = key.group(2)
+        collecting = value.count("[") > value.count("]")
+        if not collecting:
+            patterns += [a or b for a, b in re.findall(r"\"([^\"]*)\"|'([^']*)'", value)]
+            value = ""
+    return patterns
+
+
+def ruff_markdown_excluded(text: str, prefix: str) -> bool | None:
+    """Whether a ruff config keeps *.md files out of ruff (and so out of `ruff format`).
+
+    prefix is "tool.ruff" for pyproject.toml and "" for ruff.toml. Looks at
+    exclude and extend-exclude, and at format.exclude. None when the file
+    cannot be parsed.
+    """
+    fmt = f"{prefix}.format" if prefix else "format"
+    wanted = {prefix: ("exclude", "extend-exclude"), fmt: ("exclude",)}
+    if tomllib is None:
+        patterns = _toml_patterns_fallback(text, wanted)
+    else:
+        try:
+            data = tomllib.loads(text)
+        except tomllib.TOMLDecodeError:
+            return None
+        patterns = []
+        for table, keys in wanted.items():
+            node = data
+            for part in table.split(".") if table else []:
+                node = node.get(part) if isinstance(node, dict) else None
+            if not isinstance(node, dict):
+                continue
+            for key in keys:
+                value = node.get(key)
+                if isinstance(value, list):
+                    patterns += [p for p in value if isinstance(p, str)]
+    return any(p.rstrip("/").endswith("*.md") for p in patterns)
+
+
+def ruff_markdown_warning(target: Path) -> str | None:
+    """A warning when the repo's ruff config would let `ruff format` rewrite Markdown."""
+    configured = ruff_config_file(target)
+    if configured is None or (target / configured).is_symlink():
+        return None
+    text = (target / configured).read_text(encoding="utf-8", errors="replace")
+    prefix = "tool.ruff" if configured == "pyproject.toml" else ""
+    if ruff_markdown_excluded(text, prefix) is not False:
+        return None
+    table = "[tool.ruff.format]" if prefix else "[format]"
+    where = "[tool.ruff] in pyproject.toml" if prefix else configured
+    return (
+        f"warning: ruff is configured by {where}, and none of its exclude, "
+        "extend-exclude or format exclude lists leaves out *.md. ruff format also formats Python "
+        "code blocks inside Markdown (skill pages and references). To keep "
+        f'them as written, add exclude = ["*.md"] under {table}.'
+    )
+
+
+def update_pins(
+    target: Path, sha: str, tag: str, apply: bool, shown_target: str | None = None
+) -> int:
     candidates: list[str] = []
     workflows = target / ".github" / "workflows"
     if workflows.is_dir():
@@ -313,7 +441,7 @@ def update_pins(target: Path, sha: str, tag: str, apply: bool) -> int:
     if (target / ".pre-commit-config.yaml").exists():
         candidates.append(".pre-commit-config.yaml")
 
-    changed = pins = 0
+    changed = pins = headers = 0
     for rel in candidates:
         path = target / rel
         link = symlink_in_path(target, rel)
@@ -323,29 +451,59 @@ def update_pins(target: Path, sha: str, tag: str, apply: bool) -> int:
         if not path.is_file():
             continue
         old = path.read_text(encoding="utf-8")
+        header_count = 0
         if rel == ".pre-commit-config.yaml":
             new, count = rewrite_precommit_rev(old, sha, tag)
+            new, header_count = rewrite_precommit_header(new, tag)
         else:
             new, count = rewrite_workflow_pins(old, sha, tag)
-        if not count:
+        if not count and not header_count:
             continue
         pins += count
+        headers += header_count
+        what = f"{count} pin(s)" + (f", {header_count} header line" if header_count else "")
         if new == old:
-            print(f"same    {rel}: {count} pin(s) already at {tag}")
+            print(f"same    {rel}: {what} already at {tag}")
             continue
         changed += 1
         verb = "update" if apply else "would update"
-        print(f"{verb}  {rel}: {count} pin(s)")
+        print(f"{verb}  {rel}: {what}")
         if apply:
             write_atomic(path, new)
         print_diff(old, new, rel)
 
     if not pins:
         print("no plugin-ci pins found (is this repo stamped? run without --update-pins first)")
-    print(f"summary: {changed} file(s) to change, {pins} pin(s) found")
+    print(
+        f"summary: {changed} file(s) to change, {pins} pin(s) found, {headers} header line(s) found"
+    )
     if not apply and changed:
         print("dry run: re-run with --apply to write these files")
+    print_upgrade_advice(target, sha, tag, shown_target or str(target))
     return 0
+
+
+def print_upgrade_advice(target: Path, sha: str, tag: str, shown_target: str) -> None:
+    """After --update-pins: stamped files the repo lacks, and the ruff/Markdown warning."""
+    missing = missing_stamped_files(target)
+    if missing:
+        print()
+        print("New in this release, not applied (stamped files this repo does not have):")
+        for rel in missing:
+            print(f"  {rel}")
+        script = os.path.relpath(Path(__file__).resolve())
+        command = " ".join(
+            shlex.quote(part)
+            for part in ("python3", script, shown_target, "--sha", sha, "--tag", tag)
+        )
+        print("To see them as diffs, then create them (existing files are left alone):")
+        print(f"  {command}")
+        print(f"  {command} --apply")
+
+    warning = ruff_markdown_warning(target)
+    if warning:
+        print()
+        print(warning)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -365,7 +523,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"mode: {mode}, " + ("apply" if args.apply else "dry run (nothing is written)"))
     print()
     if args.update_pins:
-        return update_pins(target, sha, tag, args.apply)
+        return update_pins(target, sha, tag, args.apply, str(args.target))
     return stamp(target, sha, tag, args.apply, args.force)
 
 

@@ -57,10 +57,10 @@ on:
 permissions: {}
 
 env:
-  SKILL_SCANNER_VERSION: "2.3.2"
-  SKILLSPECTOR_VERSION: "2.13.7"
-  # sha256 of skillspector-2.13.7-py3-none-any.whl, NVIDIA/SkillSpector release v2.13.7.
-  SKILLSPECTOR_WHEEL_SHA256: "e2356aa11f0d484f789543f25da6208fe2408641c8b16e7b59bc6600c5c39ffb"
+  SKILL_SCANNER_VERSION: "2.3.3"
+  SKILLSPECTOR_VERSION: "2.13.8"
+  # sha256 of skillspector-2.13.8-py3-none-any.whl, NVIDIA/SkillSpector release v2.13.8.
+  SKILLSPECTOR_WHEEL_SHA256: "ad3e91a23830434d798cba46d3cf7b431990f64e6b7397939713305e55da1332"
 
 jobs:
   paths:
@@ -201,7 +201,7 @@ jobs:
           echo "+ ${cmd[*]} ${common[*]}"
           "${cmd[@]}" "${common[@]}"
 
-      # Shapes only what reaches the Security tab: skill-scanner 2.3.2 writes a
+      # Shapes only what reaches the Security tab: skill-scanner 2.3.3 writes a
       # policy-suppressed finding into SARIF with a `suppressions` entry, which
       # code scanning shows as an open alert, and most of its results on a real
       # plugin are note-level manifest hints. Tested by

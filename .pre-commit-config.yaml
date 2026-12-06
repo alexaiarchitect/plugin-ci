@@ -13,13 +13,15 @@ repos:
       - id: detect-private-key
         exclude: ^tests/fixture-plugin/
 
+  # shellcheck 0.11.0 here; lint.yml runs 0.12.0. Move to v0.12.0.x once
+  # shellcheck-py publishes it.
   - repo: https://github.com/shellcheck-py/shellcheck-py
     rev: v0.11.0.1
     hooks:
       - id: shellcheck
 
   - repo: https://github.com/scop/pre-commit-shfmt
-    rev: v3.14.1-1
+    rev: v3.15.0-1
     hooks:
       - id: shfmt
 

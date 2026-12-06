@@ -18,8 +18,9 @@
 - id: plugin-pytest
   name: pytest (tests/)
   description: >-
-    Run the plugin's pytest suite with the first Python that can import pytest:
-    $PLUGIN_CI_PYTHON, .venv/bin/python, venv/bin/python, python3, then
+    Run `-m pytest tests` plus the hook's args with the first Python that can
+    import pytest: $PLUGIN_CI_PYTHON, the path in a one-line .plugin-ci-python
+    file at the repo root, .venv/bin/python, venv/bin/python, python3, then
     python3.13 down to python3.10. Passes when there is no tests/ directory.
   entry: hooks-precommit/plugin-pytest.sh
   language: script
