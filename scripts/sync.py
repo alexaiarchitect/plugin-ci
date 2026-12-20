@@ -115,7 +115,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         epilog=(
             "Files: "
             + ", ".join(dest for _, dest, _ in MAPPING)
-            + ". Example: scripts/sync.py ../secret-guard --sha <40-hex> --tag v0.3.0"
+            + ". Example: scripts/sync.py ../secret-guard --sha <40-hex> --tag v0.3.1"
         ),
     )
     parser.add_argument("target", type=Path, help="path to the plugin repository root")
@@ -170,7 +170,7 @@ def resolve_pin(sha: str | None, tag: str | None) -> tuple[str, str]:
         )
     if not tag or not TAG_RE.match(tag):
         raise SystemExit(
-            "error: need a plugin-ci tag such as v0.3.0 (pass --tag, or check out a tagged commit)"
+            "error: need a plugin-ci tag such as v0.3.1 (pass --tag, or check out a tagged commit)"
         )
     return sha, tag
 

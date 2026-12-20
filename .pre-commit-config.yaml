@@ -13,10 +13,9 @@ repos:
       - id: detect-private-key
         exclude: ^tests/fixture-plugin/
 
-  # shellcheck 0.11.0 here; lint.yml runs 0.12.0. Move to v0.12.0.x once
-  # shellcheck-py publishes it.
+  # shellcheck 0.12.0, the same version lint.yml runs.
   - repo: https://github.com/shellcheck-py/shellcheck-py
-    rev: v0.11.0.1
+    rev: v0.12.0.1
     hooks:
       - id: shellcheck
 
@@ -26,7 +25,7 @@ repos:
       - id: shfmt
 
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.17.6
+    rev: v0.17.8
     hooks:
       - id: ruff-check
       - id: ruff-format

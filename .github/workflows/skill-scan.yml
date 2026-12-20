@@ -58,9 +58,9 @@ permissions: {}
 
 env:
   SKILL_SCANNER_VERSION: "2.3.3"
-  SKILLSPECTOR_VERSION: "2.13.8"
-  # sha256 of skillspector-2.13.8-py3-none-any.whl, NVIDIA/SkillSpector release v2.13.8.
-  SKILLSPECTOR_WHEEL_SHA256: "ad3e91a23830434d798cba46d3cf7b431990f64e6b7397939713305e55da1332"
+  SKILLSPECTOR_VERSION: "2.14.0"
+  # sha256 of skillspector-2.14.0-py3-none-any.whl, NVIDIA/SkillSpector release v2.14.0.
+  SKILLSPECTOR_WHEEL_SHA256: "c3e5b68d1094562676cfaf2b12c15935cac06f7b9e9916498cec6b61419109af"
 
 jobs:
   paths:
@@ -266,7 +266,7 @@ jobs:
 
       - name: Upload SARIF
         if: always() && inputs.upload-sarif && steps.filtered.outputs.sarif != ''
-        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           sarif_file: ${{ steps.filtered.outputs.sarif }}
           category: skill-scanner/${{ matrix.path }}

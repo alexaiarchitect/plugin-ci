@@ -24,8 +24,8 @@
 #   (or a venv outside the checkout, named in .plugin-ci-python, when your
 #   tests walk the repo tree).
 # - Hooks with language: golang (actionlint, gitleaks) let pre-commit download Go.
-# - shellcheck here is shellcheck-py v0.11.0.1 (shellcheck 0.11.0); lint.yml's
-#   shell job runs shellcheck 0.12.0, which has rules 0.11 lacks (SC2337).
+# - shellcheck here is shellcheck-py v0.12.0.1 (shellcheck 0.12.0), the same
+#   version lint.yml's shell job runs.
 #
 # In CI, plugin-ci's lint.yml runs this file with SKIP set to
 # plugin-pytest,plugin-validate,skill-scanner (its pre-commit-skip input),
@@ -49,10 +49,9 @@ repos:
         # Test fixtures hold fake keys on purpose.
         exclude: ^tests/(fixtures|fixture-plugin|hook_cases)/
 
-  # shellcheck 0.11.0; CI's lint.yml runs 0.12.0 (no shellcheck-py release
-  # for 0.12 yet), so CI can report a few findings this hook does not.
+  # shellcheck 0.12.0, the same version CI's lint.yml runs.
   - repo: https://github.com/shellcheck-py/shellcheck-py
-    rev: v0.11.0.1
+    rev: v0.12.0.1
     hooks:
       - id: shellcheck
         # Follow `source` of files that are not checked themselves (for
@@ -65,7 +64,7 @@ repos:
       - id: shfmt
 
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.17.6
+    rev: v0.17.8
     hooks:
       - id: ruff-check
       # ruff-format also formats Python code blocks inside Markdown files.

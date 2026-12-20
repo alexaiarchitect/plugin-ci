@@ -105,20 +105,20 @@ system `python3`; `/bin/bash` is still the system bash 3.2.
 | `pre-commit-skip` | string | `"plugin-pytest,plugin-validate,skill-scanner"` | Hook ids passed to pre-commit as `SKIP`, because `plugin-test.yml` and `skill-scan.yml` already run those checks. Empty skips nothing. pytest is installed for the job only when `plugin-pytest` is not skipped |
 
 Tool versions: shellcheck 0.12.0, shfmt 3.15.0 and actionlint 1.7.12 (release
-binaries, SHA-256 verified), ruff 0.17.6, zizmor 1.33.1, pre-commit 4.7.0 (pip,
+binaries, SHA-256 verified), ruff 0.17.8, zizmor 1.33.1, pre-commit 4.7.0 (pip,
 exact versions). shellcheck is installed instead of taken from the runner
 image, so its rule set only changes with a plugin-ci release; it runs with
 `--external-sources` so a script may `source` a file that is not checked
 itself, and actionlint uses the same binary for `run:` scripts.
 
-**shellcheck in CI and in pre-commit differ.** The pre-commit hook comes from
-shellcheck-py, which has no 0.12 release yet, so the template keeps
-`v0.11.0.1` (shellcheck 0.11.0). CI's 0.12.0 knows rules that 0.11 does not,
-for example SC2337 (`cmd | grep -q` under `pipefail` is racy; use
-`grep -q ... <<<"$value"` or `[[ $value =~ $re ]]`), so CI can report a
-finding that your local hook passed. A local `actionlint` also uses whatever
-`shellcheck` is on your PATH. Install shellcheck 0.12.0 locally to see the same
-findings, and move the hook to a `v0.12.0.x` rev once shellcheck-py tags one.
+**shellcheck in CI and in pre-commit.** Both run shellcheck 0.12.0: CI
+installs the release binary, and since 0.3.1 the pre-commit template uses
+shellcheck-py `v0.12.0.1`. A repo whose hook is still at
+`v0.11.0.1` (shellcheck 0.11.0) can pass locally and fail in CI on rules 0.11
+does not know, for example SC2337 (`cmd | grep -q` under `pipefail` is racy;
+use `grep -q ... <<<"$value"` or `[[ $value =~ $re ]]`); move its hook to
+`v0.12.0.1`. A local `actionlint` uses whatever `shellcheck` is on your PATH,
+so install shellcheck 0.12.0 locally to see the same findings there.
 
 ruff uses your repository's ruff configuration. Without one, ruff 0.17 applies
 its own default rule set, which is much wider than older ruff defaults; see
@@ -178,7 +178,7 @@ runs as one job, `SkillSpector (non-blocking)`, that scans each path holding a
 (`skillspector-sarif`), because its SARIF holds several runs per file and code
 scanning rejects that.
 
-SkillSpector 2.13.8 is installed only from the NVIDIA GitHub release wheel,
+SkillSpector 2.14.0 is installed only from the NVIDIA GitHub release wheel,
 checked against a hard-coded SHA-256, never by name from PyPI: the PyPI name has
 an OSV malicious-package advisory (MAL-2026-6561). Its dependencies still
 resolve from PyPI.
@@ -200,7 +200,10 @@ needs no key. Pair it with code review.
 gitleaks 8.30.1 runs `gitleaks git --redact --report-format sarif -v .` on a
 full-history checkout. Betterleaks 1.10.1 (by the gitleaks author) runs the
 same way with `--redact`; its live validation of findings (`--validation`)
-stays off, so no found secret is ever sent anywhere. Changes to
+stays off, so no found secret is ever sent anywhere. Betterleaks stays on 1.x
+for now: in v2, `-v` turns that validation on (found credentials go to their
+providers), the SARIF report flags are gone and legacy allowlists fail to
+load; the move to v2 is planned as a separate release. Changes to
 `.gitleaks.toml` can hide leaks, so review them like code (CODEOWNERS).
 
 ### `plugin-eval-live.yml` inputs (off by default)
@@ -228,7 +231,7 @@ To enable live evals later, in the plugin repo:
 
    ```yaml
    live-eval:
-     uses: alexaiarchitect/plugin-ci/.github/workflows/plugin-eval-live.yml@<sha> # v0.3.0
+     uses: alexaiarchitect/plugin-ci/.github/workflows/plugin-eval-live.yml@<sha> # v0.3.1
      permissions:
        contents: read
      secrets:
@@ -241,7 +244,7 @@ The cost ceiling is enforced by the CLI (`--max-cost-usd`, exit 2 when hit).
 
 The thin caller (`templates/caller-ci.yml`) pins plugin-ci by full commit SHA
 with the tag as a comment; Dependabot (`github-actions` ecosystem) bumps it.
-Releases are tagged `vMAJOR.MINOR.PATCH`; this README describes `v0.3.0`.
+Releases are tagged `vMAJOR.MINOR.PATCH`; this README describes `v0.3.1`.
 
 ```yaml
 name: ci
@@ -258,22 +261,22 @@ concurrency:
   cancel-in-progress: true
 jobs:
   plugin-test:
-    uses: alexaiarchitect/plugin-ci/.github/workflows/plugin-test.yml@<40-char sha> # v0.3.0
+    uses: alexaiarchitect/plugin-ci/.github/workflows/plugin-test.yml@<40-char sha> # v0.3.1
     permissions:
       contents: read
   lint:
-    uses: alexaiarchitect/plugin-ci/.github/workflows/lint.yml@<40-char sha> # v0.3.0
+    uses: alexaiarchitect/plugin-ci/.github/workflows/lint.yml@<40-char sha> # v0.3.1
     permissions:
       contents: read
   skill-scan:
-    uses: alexaiarchitect/plugin-ci/.github/workflows/skill-scan.yml@<40-char sha> # v0.3.0
+    uses: alexaiarchitect/plugin-ci/.github/workflows/skill-scan.yml@<40-char sha> # v0.3.1
     permissions:
       contents: read
       security-events: write
     with:
       upload-sarif: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
   secret-scan:
-    uses: alexaiarchitect/plugin-ci/.github/workflows/secret-scan.yml@<40-char sha> # v0.3.0
+    uses: alexaiarchitect/plugin-ci/.github/workflows/secret-scan.yml@<40-char sha> # v0.3.1
     permissions:
       contents: read
       security-events: write
@@ -290,10 +293,10 @@ Dry run is the default: without `--apply`, `sync.py` only prints what it would
 write, as diffs, and writes nothing.
 
 ```sh
-python3 scripts/sync.py ../my-plugin --sha <plugin-ci commit sha> --tag v0.3.0           # dry run: prints diffs
-python3 scripts/sync.py ../my-plugin --sha <plugin-ci commit sha> --tag v0.3.0 --apply   # writes missing files
-python3 scripts/sync.py ../my-plugin --sha <sha> --tag v0.3.0 --apply --force            # also overwrites existing files
-python3 scripts/sync.py ../my-plugin --sha <sha> --tag v0.3.0 --update-pins --apply      # moves only the plugin-ci pins
+python3 scripts/sync.py ../my-plugin --sha <plugin-ci commit sha> --tag v0.3.1           # dry run: prints diffs
+python3 scripts/sync.py ../my-plugin --sha <plugin-ci commit sha> --tag v0.3.1 --apply   # writes missing files
+python3 scripts/sync.py ../my-plugin --sha <sha> --tag v0.3.1 --apply --force            # also overwrites existing files
+python3 scripts/sync.py ../my-plugin --sha <sha> --tag v0.3.1 --update-pins --apply      # moves only the plugin-ci pins
 ```
 
 Without `--sha`/`--tag` it uses this checkout's `HEAD` and its exact tag. A
@@ -416,9 +419,8 @@ not from the plugin. In order:
   `check-json`, `shellcheck`, `shfmt`, `actionlint`, `zizmor`, `gitleaks`) so
   the ruff hooks check fixtures as CI does.
 - With the default `shell-paths`, CI checks every tracked `*.sh` file, as the
-  pre-commit shellcheck and shfmt hooks do. Both run shellcheck with
-  `--external-sources`, but not the same version (0.12.0 in CI, 0.11.0 in
-  the hook; see "shellcheck in CI and in pre-commit differ").
+  pre-commit shellcheck and shfmt hooks do. Both run shellcheck 0.12.0 with
+  `--external-sources` (see "shellcheck in CI and in pre-commit").
 - zizmor in CI runs `zizmor .`, which audits the root `.github/` and not
   workflow files elsewhere in the tree. The pre-commit hook gets every
   matching file, so a workflow fixture outside `tests/fixtures/` would be

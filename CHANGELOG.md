@@ -5,6 +5,32 @@ All notable changes to this project are documented here. The format follows
 [Semantic Versioning](https://semver.org/). Callers pin a release by its full
 commit SHA, with the tag as a comment.
 
+## [0.3.1] - 2026-12-20
+
+Pin updates only; no input, output or behaviour changes.
+
+### Changed
+
+- NVIDIA SkillSpector 2.13.8 → 2.14.0 (`skill-scan.yml`; wheel SHA-256
+  `c3e5b68d…419109af`, from the v2.14.0 release asset).
+- `github/codeql-action/upload-sarif` v4.39.5 → v4.39.7
+  (`536ab0cf61cdc964bbc218ac93b5274e7c297b2c`) in `skill-scan.yml`,
+  `secret-scan.yml` (both uploads), `scorecard.yml` and
+  `templates/scorecard.yml`.
+- `actions/setup-node` v7.1.0 → v7.2.0
+  (`8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce`) in `plugin-test.yml` and
+  `plugin-eval-live.yml`.
+- ruff 0.17.6 → 0.17.8 (`lint.yml`) and `astral-sh/ruff-pre-commit`
+  `v0.17.6` → `v0.17.8` (both pre-commit configs).
+- shellcheck-py `v0.11.0.1` → `v0.12.0.1` (both pre-commit configs), so the
+  pre-commit hook now runs shellcheck 0.12.0, the version `lint.yml` already
+  installs. README and template comments no longer describe a version gap.
+- Betterleaks stays at 1.10.1. `secret-scan.yml` and the README say why v2
+  is not adopted yet: in v2 `-v` turns on validation, which sends found
+  credentials to their providers; the SARIF report flags were removed; and
+  legacy allowlists fail to load. The migration is planned separately.
+- README and `sync.py` examples name `v0.3.1`.
+
 ## [0.3.0] - 2026-12-06
 
 Tool updates and follow-ups from the adopters of 0.2.0.
